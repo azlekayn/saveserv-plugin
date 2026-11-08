@@ -571,7 +571,10 @@ fn worker(app: &'static App, rx: Receiver<Job>) {
             }
             Some(Job::Pair) => pair(app),
             Some(Job::Discover) => {
-                let found = saveserv::discover(saveserv::DEFAULT_PORT);
+                let (found, report) = saveserv::discover_verbose(saveserv::DEFAULT_PORT);
+                for line in &report {
+                    app.host.log(&format!("find server: {line}"));
+                }
                 let has_server = app.cfg().server.is_some();
                 {
                     let mut s = app.shared.lock().unwrap();

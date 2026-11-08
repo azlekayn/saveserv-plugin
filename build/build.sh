@@ -19,8 +19,9 @@ if [ "${1:-}" = windows ]; then
     cp target/x86_64-pc-windows-gnu/release/saveserv_plugin.dll dist/saveserv.dll
 fi
 if [ "${1:-}" = test ]; then
-    # The server wants a newer Python than the SDK's: the official image (with gcc and curl) runs the test.
-    podman run --rm -v "$ROOT:$ROOT:z" -w "$ROOT" docker.io/library/python:3.12-bookworm \
+    # The server wants a newer Python than the SDK's: the official image (with gcc and curl) runs the test. No
+    # network: the plugin's discovery would find real servers on the LAN too, and pair with them.
+    podman run --rm --network none -v "$ROOT:$ROOT:z" -w "$ROOT" docker.io/library/python:3.12-bookworm \
         tests/run.sh dist/saveserv.so external/SaveServ/server/saveserv.py
 fi
 ls -la dist

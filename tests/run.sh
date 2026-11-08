@@ -1,6 +1,7 @@
 #!/bin/sh
 # End-to-end test of the plugin against a throwaway SaveServ server: two devices, their own settings and save folders,
-# nothing of a real server or a real save touched. Runs inside the build container (build/plugin.sh test), which has
+# nothing of a real server or a real save touched. Run it without a network (podman run --network none; build/build.sh
+# test does): discovery would otherwise find real servers on the LAN as well. Runs inside the build container (build/plugin.sh test), which has
 # python3, curl and a C compiler. Usage: tests/run.sh <saveserv.so> <SaveServ's server/saveserv.py>
 set -u
 SO=$1 PY=$2
