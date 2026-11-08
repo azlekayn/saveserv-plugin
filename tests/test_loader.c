@@ -55,6 +55,7 @@ int main(int argc, char **argv) {
     check("a tab each", rp_loader_tab_count() == expected);
     check("a tab that doesn't exist has an empty label", !strcmp(rp_loader_tab_label(99), ""));
     rp_loader_draw_tab(99); // does nothing
+    check("nothing is asking for attention", rp_loader_attention_tab() == -1);
     if (expected) {
         check("the tab's name", !strcmp(rp_loader_tab_label(0), "SaveServ"));
         rp_loader_draw_tab(0);

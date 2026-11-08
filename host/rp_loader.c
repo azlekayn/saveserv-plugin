@@ -27,6 +27,7 @@ enum { MAX_PLUGINS = 8, MAX_NAME = 64 };
 static struct {
     const rp_plugin *plugin;
     rp_host host;
+    int attention; /* its request has been answered */
 } g_loaded[MAX_PLUGINS];
 static int g_count;
 static void (*g_log)(const char *);
@@ -185,7 +186,7 @@ static void load_one(const char *dir, const char *file, const char *data_root, c
     host->size = sizeof *host;
     host->data_dir = data_dir;
     plugin = init(host);
-    if (!plugin || plugin->abi != RP_ABI || plugin->size < sizeof(rp_plugin)) {
+    if (!plugin || plugin->abi != RP_ABI || plugin->size < RP_PLUGIN_MIN_SIZE) {
         say("declined to load, or built for another plugin ABI", file);
         return;
     }
@@ -230,6 +231,36 @@ const char *rp_loader_tab_label(int tab) {
 void rp_loader_draw_tab(int tab) {
     int i = tab_owner(tab);
     if (i >= 0) g_loaded[i].plugin->draw_tab();
+}
+
+static const char *attention_of(int i) {
+    const rp_plugin *p = g_loaded[i].plugin;
+    const char *text;
+    if (p->size < offsetof(rp_plugin, attention) + sizeof p->attention || !p->attention) return NULL;
+    text = p->attention();
+    return text && *text ? text : NULL;
+}
+
+const char *rp_loader_attention_text(void) {
+    for (int i = 0; i < g_count; i++) {
+        const char *text = attention_of(i);
+        if (text) return text;
+    }
+    return NULL;
+}
+
+int rp_loader_attention_tab(void) {
+    int tab = -1, t = 0;
+    for (int i = 0; i < g_count; i++) {
+        if (!attention_of(i)) {
+            g_loaded[i].attention = 0;
+        } else if (!g_loaded[i].attention && has_tab(i) && tab < 0) {
+            g_loaded[i].attention = 1;
+            tab = t;
+        }
+        t += has_tab(i);
+    }
+    return tab;
 }
 
 static void set_save_dir(const char *save_dir) {

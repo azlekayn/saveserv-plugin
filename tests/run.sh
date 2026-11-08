@@ -82,7 +82,8 @@ ok "b: received at the next release" "$(cat "$T/b/save/main")" "main-2"
 # both changed: a conflict; keeping the server's copy puts it in place and keeps b's as a backup
 printf main-3a >"$T/a/save/main"; run dev a loading committed shutdown 8000
 printf main-3b >"$T/b/save/main"
-run dev b released until "changed here and on" 10 click "##ss_keep_server" until "Save received" 10
+run dev b released until "changed here and on" 10 attention 1 click "##ss_keep_server" until "Save received" 10 attention 0
+ok "b: a conflict asks for the player, until settled" "$?" 0
 ok "b: conflict, server's kept" "$(cat "$T/b/save/main")" "main-3a"
 ok "b: its own copy kept aside" "$(tar -xOf "$T/b/data/backups/test/$(ls -t "$T/b/data/backups/test" | head -1)" main)" "main-3b"
 
@@ -112,6 +113,15 @@ cc -std=c99 -D_DEFAULT_SOURCE -O1 -Wall -Wextra -I"$HERE/../include" -I"$HERE/..
 SAVESERV_CONFIG=$T/l.cfg "$T/loader" "$T/l/plugins" "$T/l/data" "$T/l/save" 1 >>"$T/log" 2>&1
 ok "l: the host loader" "$?" 0
 ok "l: no plugins folder is fine" "$(SAVESERV_CONFIG=$T/l.cfg "$T/loader" "$T/l/none" "$T/l/data" "$T/l/save" 0 >/dev/null 2>&1; echo $?)" 0
+
+# the loader takes the player to a tab once per request, and still loads a plugin built with the first header
+cc -std=c99 -D_DEFAULT_SOURCE -O1 -Wall -Wextra -shared -fPIC -I"$HERE/../include" -o "$T/fake.so" "$HERE/fake_plugin.c"
+cc -std=c99 -D_DEFAULT_SOURCE -O1 -Wall -Wextra -I"$HERE/../include" -I"$HERE/../host" -o "$T/attention" "$HERE/test_attention.c" "$HERE/../host/rp_loader.c" -ldl
+mkdir -p "$T/a2/plugins"; cp "$T/fake.so" "$T/a2/plugins/"
+"$T/attention" "$T/a2/plugins" "$T/a2/data" >>"$T/log" 2>&1
+ok "l: attention, once per request" "$?" 0
+FAKE_OLD=1 "$T/attention" "$T/a2/plugins" "$T/a2/data" >>"$T/log" 2>&1
+ok "l: a plugin from the first header loads, and never asks" "$?" 0
 
 # unpair
 run dev a click "##ss_unpair" click "##ss_unpair" until "Unpaired" 5

@@ -65,6 +65,22 @@ XC2 predates this loader: its `runtime/plugins.c` does the same job.
   after. On a Steam Deck in Game Mode that also brings up the on-screen
   keyboard.
 
+### Conflicts: take the player to the tab
+
+A save conflict is a question only the player can answer, and they may be on
+another page or not in the menu at all. Once per frame while your menu can act
+on it:
+
+```c
+int tab = rp_loader_attention_tab();
+if (tab >= 0) open_plugin_tab(tab);
+```
+
+It returns a tab once per request, so the player can leave the page again. A
+port with a start screen switches page. One that boots straight into the game
+can show `rp_loader_attention_text()`, a line in the menu's language saying what
+needs the player, as a notice pointing to the tab.
+
 ### Menus that aren't Dear ImGui
 
 The plugin only ever calls your row functions, so any menu can host it. For a
@@ -156,6 +172,9 @@ the plugin replaces it with the same server data:
   Portuguese text.
 - `backup_saves` → its existing `backup-<date>-sync` copy, so the Saves page's
   Backups keep working.
+- Its launcher switched to the Saves page once when a conflict came up. Keep
+  that with `attention`: switch to the page holding the plugin's rows when it
+  goes from `NULL` to a message.
 
 ### Rogue Galaxy Recomp (PS2Recomp)
 

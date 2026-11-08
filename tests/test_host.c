@@ -7,6 +7,7 @@
 //   until <text> [<s>]     draw every 100 ms until a row contains <text> (default 30 s; exit 1 on timeout)
 //   pin <file>             until a "PIN" heading shows, then write its digits to <file>
 //   released | loading | committed     the save hooks
+//   attention <0|1>        attention must return nothing (0) or a line (1)
 //   shutdown <ms>
 //   sleep <ms>
 //
@@ -144,6 +145,11 @@ int main(int argc, char **argv) {
             fprintf(f, "%s\n", digits);
             fclose(f);
             printf("pin %s\n", digits);
+        } else if (!strcmp(c, "attention") && a + 1 < argc) {
+            int want = atoi(argv[++a]);
+            const char *line = P->attention();
+            printf("attention: %s\n", line ? line : "(none)");
+            if ((line != NULL) != want) { printf("FAIL: attention, wanted %d\n", want); return 1; }
         } else if (!strcmp(c, "released")) {
             P->saves_released();
         } else if (!strcmp(c, "loading")) {

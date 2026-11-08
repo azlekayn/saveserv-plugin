@@ -100,7 +100,19 @@ typedef struct rp_plugin {
     void (*saves_loading)(void);    /* returns once save_dir is final; may block a few seconds */
     void (*saves_committed)(void);  /* returns at once */
     void (*shutdown)(int max_ms);   /* finishes pending work for at most max_ms, then stops */
+
+    /* ---- added after the first ports shipped: a host checks size before reading these. */
+    /* NULL, or a NULL return: nothing needs the player. Otherwise one short line in the menu's language saying what does
+     * (a save conflict to settle). When it goes from NULL to a message the host takes the player to this plugin's tab,
+     * once, at the first moment it can, and may show the line. The string stays valid until the next call. Any host
+     * thread; returns at once. */
+    const char *(*attention)(void);
 } rp_plugin;
+
+/* The smallest structs the other side may hand over: everything before the fields added later. Check size against these,
+ * not sizeof, or a plugin or host built with an earlier header is turned away. */
+#define RP_HOST_MIN_SIZE offsetof(rp_host, save_format)
+#define RP_PLUGIN_MIN_SIZE offsetof(rp_plugin, attention)
 
 /* Exported by the plugin as RP_INIT_SYMBOL. NULL: not loaded (wrong abi, unsupported game). */
 typedef const rp_plugin *(*rp_init_fn)(const rp_host *host);

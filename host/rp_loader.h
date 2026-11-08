@@ -26,6 +26,15 @@ int rp_loader_tab_count(void);
 const char *rp_loader_tab_label(int tab);   /* "" for a tab that does not exist */
 void rp_loader_draw_tab(int tab);           /* on the UI thread, inside the port's frame */
 
+/* Call once per frame on the UI thread. The tab to take the player to, once per request (a plugin has a question, such
+ * as a save conflict), or -1. A request that can't be shown yet is lost if you ignore the result, so call this only
+ * when your menu can act on it. */
+int rp_loader_attention_tab(void);
+
+/* The line saying what needs the player, in the menu's language, or NULL. For a status bar or an in-game notice; valid
+ * until the next call. */
+const char *rp_loader_attention_text(void);
+
 /* The save hooks: see the save rule in SPEC.md. save_dir may be NULL to keep the folder already set. */
 void rp_loader_saves_released(const char *save_dir);
 void rp_loader_saves_loading(const char *save_dir);

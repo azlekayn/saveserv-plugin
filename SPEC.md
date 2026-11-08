@@ -20,7 +20,7 @@ behind it.
 3. It calls `recomp_plugin_init(&host)` with an `rp_host` (below). The plugin
    returns an `rp_plugin`, or `NULL` to stay inactive (another ABI, a game it
    doesn't support). The host checks `p->abi == RP_ABI` and
-   `p->size >= sizeof(rp_plugin)`.
+   `p->size >= RP_PLUGIN_MIN_SIZE`.
 4. Each plugin gets its own `rp_host`, because `data_dir` differs (see below).
 
 Hosts should load at most a handful of plugins and log what they loaded.
@@ -57,6 +57,7 @@ Every string and function pointer stays valid until `shutdown` returns.
 | `saves_loading()` | The thread that starts the game | The game is about to read its saves. Returns once `save_dir` is final. May block for a few seconds (the plugin keeps it short, for example by not waiting on a server that just failed to answer). |
 | `saves_committed()` | Any thread | The game finished writing a save. Returns at once. |
 | `shutdown(max_ms)` | Before a normal exit | Finish pending work (the last upload) for at most `max_ms`, then stop. |
+| `attention()` | Any thread, polled | Optional, may be `NULL`. Returns `NULL` while nothing needs the player, otherwise one short line in the menu's language saying what does, such as a save conflict to settle. Valid until the next call; returns at once. When it goes from `NULL` to a message, the host takes the player to this plugin's tab, once, at the first moment it can, and may show the line: a start screen switches to the tab, a port that boots straight into the game shows a notice pointing to it. Added after the first ports shipped, so hosts check `size` before reading it. |
 
 ### The save rule
 
@@ -141,7 +142,9 @@ only).
 
 `RP_ABI` changes only for incompatible changes. New fields are added at the
 end of a struct; each side checks the other's `size` before reading a field
-past the ones of ABI 1.
+past the ones of ABI 1. Check a struct's size against `RP_HOST_MIN_SIZE` or
+`RP_PLUGIN_MIN_SIZE`, not `sizeof`, so that one built with an earlier header
+still loads.
 
 That is a promise to ports: a port built against any version of this header
 keeps working with later plugins, and existing fields keep their position and

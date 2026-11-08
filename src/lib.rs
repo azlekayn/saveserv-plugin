@@ -82,6 +82,7 @@ pub struct RpPlugin {
     saves_loading: Option<extern "C" fn()>,
     saves_committed: Option<extern "C" fn()>,
     shutdown: Option<extern "C" fn(c_int)>,
+    attention: Option<extern "C" fn() -> *const c_char>,
 }
 
 struct Static(RpPlugin);
@@ -97,6 +98,7 @@ static PLUGIN: Static = Static(RpPlugin {
     saves_loading: Some(saves_loading),
     saves_committed: Some(saves_committed),
     shutdown: Some(shutdown),
+    attention: Some(attention),
 });
 
 /// The host's table; it outlives the plugin (recomp_plugin.h).
@@ -707,6 +709,18 @@ extern "C" fn shutdown(max_ms: c_int) {
         app.send(Job::Flush(tx));
         let _ = rx.recv_timeout(Duration::from_millis(max_ms.max(0) as u64));
     })
+}
+
+/// A conflict is a question for the player, and the port's menu may be on another page.
+extern "C" fn attention() -> *const c_char {
+    let asking = std::panic::catch_unwind(|| app().is_some_and(|app| matches!(app.shared.lk().status, Status::Conflict(_))));
+    if !asking.unwrap_or(false) {
+        std::ptr::null()
+    } else if PT.load(Ordering::Relaxed) {
+        c"Conflito de saves: escolha qual manter na aba SaveServ.".as_ptr()
+    } else {
+        c"Save conflict: choose which to keep in the SaveServ tab.".as_ptr()
+    }
 }
 
 fn buf_of(s: &str) -> Vec<u8> {
