@@ -12,6 +12,8 @@ Self-hosted save sync for recompiled game ports. There are two parts:
 There is no central service. Each player runs their own server, on a home
 machine or a NAS, and their saves stay there.
 
+![The SaveServ rows in Pokémon Z-A Recomp's Saves page, showing the device paired and up to date, with Sync now and Unpair buttons](docs/screenshot.png)
+
 - **For players:** run the server (SaveServ's README), then put `saveserv.so` (Linux, Steam Deck) or `saveserv.dll`
   (Windows) in the `plugins/` folder next to the game. Open the menu, go to
   the SaveServ tab, **Find server** (or type its address), **Pair this
