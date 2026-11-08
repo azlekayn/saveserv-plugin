@@ -17,4 +17,6 @@ saveserv = { path = "external/SaveServ" }
 opt-level = "s"
 lto = true
 strip = true
-panic = "abort"
+# Not "abort": this library runs inside someone's game, and guard() in src/lib.rs can only keep a panic out of the game
+# if panics unwind.
+panic = "unwind"

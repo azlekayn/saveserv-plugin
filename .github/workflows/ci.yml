@@ -1,0 +1,15 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Linux build and end-to-end test
+        run: build/build.sh test
+      - name: Windows build, loaded and synced under Wine
+        run: build/build.sh wine

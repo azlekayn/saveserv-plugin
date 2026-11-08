@@ -1,0 +1,5 @@
+# For tests/wine.sh: the Windows plugin under Wine against a throwaway server. Wine 10: the DLL needs
+# bcryptprimitives.dll, as any Windows 10 or later has; Debian 12's Wine 8 doesn't. Python 3.12 or newer for the server.
+FROM docker.io/library/debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends wine64 wine python3 curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*

@@ -24,10 +24,11 @@
 //! (`draw_tab`) only reads the status under a lock no request is made under.
 
 use std::ffi::{c_char, c_int, CStr, CString};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use saveserv::folder::{self, FolderOutcome, Mode, Profile, FOLDER_SLOT};
@@ -63,7 +64,12 @@ pub struct RpHost {
     button: Option<unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *const c_char) -> c_int>,
     toggle: Option<unsafe extern "C" fn(*const c_char, *const c_char, c_int, *const c_char) -> c_int>,
     text_input: Option<unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize, *const c_char) -> c_int>,
+    // Added after the first ports shipped: read only past `size` (Host::save_format).
+    save_format: *const c_char,
 }
+
+/// The smallest `rp_host` this plugin accepts: everything before the fields added later.
+const HOST_MIN_SIZE: usize = std::mem::offset_of!(RpHost, save_format);
 
 #[repr(C)]
 pub struct RpPlugin {
@@ -135,6 +141,13 @@ impl Host {
         }
         Some(out)
     }
+    fn save_format(&self) -> Option<String> {
+        let end = std::mem::offset_of!(RpHost, save_format) + std::mem::size_of::<*const c_char>();
+        if (self.h().size as usize) < end {
+            return None;
+        }
+        unsafe { rs(self.h().save_format) }.filter(|s| !s.is_empty())
+    }
     fn lock(&self) -> SaveLock {
         if let Some(f) = self.h().save_lock {
             unsafe { f() }
@@ -162,6 +175,16 @@ impl Host {
         let Some(f) = self.h().text_input else { return false };
         let (id, label, desc) = (cs(id), cs(label), cs(desc));
         unsafe { f(id.as_ptr(), label.as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len(), desc.as_ptr()) != 0 }
+    }
+}
+
+/// A lock whose holder panicked is still usable: the plugin must keep working, or at least keep out of the game's way.
+trait Lk<T> {
+    fn lk(&self) -> MutexGuard<'_, T>;
+}
+impl<T> Lk<T> for Mutex<T> {
+    fn lk(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -282,13 +305,13 @@ fn app() -> Option<&'static App> {
 
 impl App {
     fn send(&self, j: Job) {
-        let _ = self.tx.lock().unwrap().send(j);
+        let _ = self.tx.lk().send(j);
     }
     fn set(&self, s: Status) {
-        self.shared.lock().unwrap().status = s;
+        self.shared.lk().status = s;
     }
     fn note(&self, text: impl Into<String>, warn: bool) {
-        self.shared.lock().unwrap().note = Some((text.into(), warn));
+        self.shared.lk().note = Some((text.into(), warn));
     }
     fn cfg(&self) -> Config {
         Config::load(&Config::default_path())
@@ -367,12 +390,12 @@ fn status_of(o: FolderOutcome) -> Status {
 
 /// One sync of the save slot. Downloads only while the game does not hold its saves.
 fn sync_pass(app: &App) {
-    let _g = app.sync_lock.lock().unwrap();
+    let _g = app.sync_lock.lk();
     let phase = app.phase.load(Ordering::SeqCst);
     let mode = if phase == RELEASED || phase == LOADING { Mode::Both } else { Mode::UploadOnly };
     let cfg = app.cfg();
     if !cfg.paired() {
-        let mut s = app.shared.lock().unwrap();
+        let mut s = app.shared.lk();
         if !matches!(s.status, Status::Pairing { .. }) {
             s.status = Status::NotPaired;
         }
@@ -383,10 +406,10 @@ fn sync_pass(app: &App) {
     }
     let c = cfg.client().unwrap();
     app.set(Status::Busy);
-    let pending = mode == Mode::Both && app.shared.lock().unwrap().pending_server;
+    let pending = mode == Mode::Both && app.shared.lk().pending_server;
     let result = run_sync(app, &c, if pending { Mode::KeepServer } else { mode });
     if pending && result.is_ok() {
-        app.shared.lock().unwrap().pending_server = false;
+        app.shared.lk().pending_server = false;
         let _ = std::fs::remove_file(app.pending_path());
         app.host.log("the server's save, chosen in game, is in place");
     }
@@ -396,7 +419,7 @@ fn sync_pass(app: &App) {
 fn finish(app: &App, cfg: Config, result: saveserv::Result<FolderOutcome>) {
     let status = match result {
         Ok(o) => {
-            app.shared.lock().unwrap().offline_at = None;
+            app.shared.lk().offline_at = None;
             match o {
                 FolderOutcome::Uploaded => app.host.log("uploaded the save"),
                 FolderOutcome::Downloaded { .. } => app.host.log("downloaded the save"),
@@ -413,7 +436,7 @@ fn finish(app: &App, cfg: Config, result: saveserv::Result<FolderOutcome>) {
             Status::NotPaired
         }
         Err(Error::Offline(e)) => {
-            app.shared.lock().unwrap().offline_at = Some(Instant::now());
+            app.shared.lk().offline_at = Some(Instant::now());
             app.host.log(&format!("offline: {e}"));
             Status::Offline(e)
         }
@@ -438,6 +461,35 @@ fn normalize(url: &str) -> String {
     }
 }
 
+/// Is this a plain `http://` address that doesn't look like a private one? Tokens and saves would cross the internet
+/// unencrypted. Names are a guess: anything without a dot, or under a domain that is private by convention, counts as
+/// private.
+fn exposed_http(url: &str) -> bool {
+    let url = url.trim().to_ascii_lowercase();
+    let Some(rest) = url.strip_prefix("http://") else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            let [a, b, ..] = ip.octets();
+            let cgnat = a == 100 && (64..128).contains(&b); // Tailscale's range among others
+            !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || cgnat)
+        }
+        Ok(IpAddr::V6(ip)) => {
+            let first = ip.segments()[0];
+            !(ip.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80)
+        }
+        Err(_) => {
+            let name = host.trim_end_matches('.');
+            name.contains('.') && ![".lan", ".local", ".home", ".home.arpa", ".internal", ".intranet", ".ts.net"].iter().any(|d| name.ends_with(d))
+        }
+    }
+}
+
 fn set_server(app: &App, url: &str) -> bool {
     let url = normalize(url);
     match Client::new(&url, None).hello() {
@@ -449,7 +501,7 @@ fn set_server(app: &App, url: &str) -> bool {
             }
             cfg.server = Some(url.clone());
             let _ = cfg.save();
-            let mut s = app.shared.lock().unwrap();
+            let mut s = app.shared.lk();
             s.server_buf = buf_of(&url);
             s.note = Some((tr("Server found. Now pair this device.", "Servidor encontrado. Agora pareie este aparelho.").into(), false));
             true
@@ -520,12 +572,12 @@ fn resolve(app: &App, keep_local: bool) {
         // The game would overwrite it with its next save: the next start puts it in place.
         let _ = std::fs::create_dir_all(&app.data);
         let _ = std::fs::write(app.pending_path(), b"1");
-        app.shared.lock().unwrap().pending_server = true;
+        app.shared.lk().pending_server = true;
         app.set(Status::Synced { at: now(), what: Did::Nothing });
         app.note(tr("The server's save loads the next time the game starts. Until then, don't save.", "A save do servidor entra na próxima vez que o jogo iniciar. Até lá, não salve."), false);
         return;
     }
-    let _g = app.sync_lock.lock().unwrap();
+    let _g = app.sync_lock.lk();
     let cfg = app.cfg();
     let Some(c) = cfg.client().filter(|_| cfg.paired()) else { return };
     app.set(Status::Busy);
@@ -548,7 +600,7 @@ fn worker(app: &'static App, rx: Receiver<Job>) {
                 Err(_) => return,
             },
         };
-        match job {
+        let survived = caught(|| match job {
             None => {
                 due = None;
                 last_upload = Some(Instant::now());
@@ -577,7 +629,7 @@ fn worker(app: &'static App, rx: Receiver<Job>) {
                 }
                 let has_server = app.cfg().server.is_some();
                 {
-                    let mut s = app.shared.lock().unwrap();
+                    let mut s = app.shared.lk();
                     s.discovering = false;
                     s.found = found.clone();
                     if found.is_empty() {
@@ -600,14 +652,22 @@ fn worker(app: &'static App, rx: Receiver<Job>) {
                 app.set(Status::NotPaired);
                 app.note(tr("Unpaired. Remove the device on the website's Devices page too.", "Despareado. Remova o aparelho também na página Aparelhos do site."), false);
             }
+        });
+        if !survived {
+            app.set(Status::Error(tr("The sync stopped on an internal error. Try again; if it keeps happening, report it with the game's output.", "A sincronização parou por um erro interno. Tente de novo; se continuar, relate com a saída do jogo.").into()));
         }
     }
 }
 
 // ---- the hooks ------------------------------------------------------------------------
 
+/// Runs `f`, keeping a panic inside the plugin. False if it panicked. Needs the unwinding panics Cargo.toml asks for.
+fn caught(f: impl FnOnce()) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_ok()
+}
+
 fn guard(f: impl FnOnce()) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    caught(f);
 }
 
 extern "C" fn saves_released() {
@@ -622,10 +682,11 @@ extern "C" fn saves_loading() {
     guard(|| {
         let Some(app) = app() else { return };
         app.phase.store(LOADING, Ordering::SeqCst);
-        let recently_offline = app.shared.lock().unwrap().offline_at.is_some_and(|t| t.elapsed() < OFFLINE_GRACE);
+        let recently_offline = app.shared.lk().offline_at.is_some_and(|t| t.elapsed() < OFFLINE_GRACE);
         if !recently_offline {
-            sync_pass(app); // waits for a sync the worker is running
+            guard(|| sync_pass(app)); // waits for a sync the worker is running
         }
+        // Whatever happened above: the game holds its saves from here on, so nothing may download over them.
         app.phase.store(IN_GAME, Ordering::SeqCst);
     })
 }
@@ -665,11 +726,14 @@ extern "C" fn draw_tab() {
         let Some(app) = app() else { return };
         let h = app.host;
         let cfg = app.cfg();
-        let mut s = app.shared.lock().unwrap();
+        let mut s = app.shared.lk();
         let paired = cfg.paired();
         h.heading(tr("Save sync", "Sincronizar saves"));
         if let Some((n, warn)) = &s.note {
             h.text(n, *warn);
+        }
+        if cfg.server.as_deref().is_some_and(exposed_http) {
+            h.text(tr("This server uses plain http:// on a public address, so saves and the device's key travel unencrypted. Use https:// or a VPN.", "Este servidor usa http:// simples em um endereço público, então as saves e a chave do aparelho trafegam sem criptografia. Use https:// ou uma VPN."), true);
         }
         match s.status.clone() {
             Status::Pairing { pin, until } => {
@@ -764,14 +828,32 @@ extern "C" fn draw_tab() {
 /// `host` must point to a valid `rp_host` that outlives the plugin (recomp_plugin.h).
 #[no_mangle]
 pub unsafe extern "C" fn recomp_plugin_init(host: *const RpHost) -> *const RpPlugin {
-    if host.is_null() || (*host).abi != ABI || ((*host).size as usize) < std::mem::size_of::<RpHost>() {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| init(host))).unwrap_or(std::ptr::null())
+}
+
+/// Letters, digits, `.`, `-` and `_`: it ends up in the save's name on the server and in a folder name here.
+fn valid_format(f: &str) -> bool {
+    f.len() <= 32 && !f.starts_with('.') && f.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+unsafe fn init(host: *const RpHost) -> *const RpPlugin {
+    if host.is_null() || (*host).abi != ABI || ((*host).size as usize) < HOST_MIN_SIZE {
         return std::ptr::null();
     }
     let h = Host(host);
-    let (Some(game), Some(data)) = (rs((*host).game_id), rs((*host).data_dir)) else {
+    let (Some(mut game), Some(data)) = (rs((*host).game_id), rs((*host).data_dir)) else {
         h.log("no game id or data folder: not loaded");
         return std::ptr::null();
     };
+    // A save format of its own is a save of its own on the server, so devices on different formats never exchange saves.
+    let format = h.save_format();
+    if let Some(f) = &format {
+        if !valid_format(f) {
+            h.log("save_format has characters it may not: not loaded");
+            return std::ptr::null();
+        }
+        game = format!("{game}--{f}"); // (the server allows only letters, digits, `.`, `_` and `-` in a game name)
+    }
     if APP.get().is_some() {
         return &PLUGIN.0;
     }
@@ -782,7 +864,10 @@ pub unsafe extern "C" fn recomp_plugin_init(host: *const RpHost) -> *const RpPlu
     let (tx, rx) = channel();
     let app = App {
         host: h,
-        title: rs((*host).game_title).unwrap_or_else(|| game.clone()),
+        title: {
+            let title = rs((*host).game_title).unwrap_or_else(|| game.clone());
+            format.as_ref().map_or(title.clone(), |f| format!("{title} [{f}]"))
+        },
         game,
         files: h.save_files(),
         shared: Mutex::new(Shared {
@@ -804,11 +889,40 @@ pub unsafe extern "C" fn recomp_plugin_init(host: *const RpHost) -> *const RpPlu
     };
     if cfg.paired() {
         // Shown until the first sync says otherwise.
-        app.shared.lock().unwrap().status = Status::Busy;
+        app.shared.lk().status = Status::Busy;
     }
     let _ = APP.set(app);
     let app = APP.get().unwrap();
     std::thread::Builder::new().name("saveserv".into()).spawn(move || worker(app, rx)).ok();
     h.log(&format!("loaded for {} ({})", app.game, if cfg.paired() { cfg.host() } else { "not paired".into() }));
     &PLUGIN.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{exposed_http, valid_format};
+
+    #[test]
+    fn plain_http_is_only_flagged_on_public_addresses() {
+        for private in [
+            "http://192.168.1.20:8787", "http://10.0.0.5", "http://127.0.0.1:8787", "http://100.83.205.23", "http://[fd00::1]:8787",
+            "http://[::1]", "http://saveserv", "http://saveserv.lan", "http://saves.local/", "http://x.home.arpa", "http://box.tailnet.ts.net",
+        ] {
+            assert!(!exposed_http(private), "{private}");
+        }
+        for public in ["http://8.8.8.8", "http://saves.example.com", "HTTP://saves.example.com:8787/x", "http://[2001:4860::1]", "http://100.128.0.1"] {
+            assert!(exposed_http(public), "{public}");
+        }
+        assert!(!exposed_http("https://saves.example.com"));
+    }
+
+    #[test]
+    fn save_formats_stay_safe_names() {
+        for good in ["2", "v1.2", "ps2-card_8mb"] {
+            assert!(valid_format(good), "{good}");
+        }
+        for bad in ["../x", "a/b", "a b", "a\\b", ".hidden", "a@b", "tab\t"] {
+            assert!(!valid_format(bad), "{bad}");
+        }
+    }
 }

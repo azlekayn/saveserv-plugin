@@ -82,6 +82,12 @@ typedef struct rp_host {
     /* A row showing buf; activating it lets the user edit the text (the host's text field, an on-screen keyboard on a
      * handheld). 1 on the frame the user confirms: buf (NUL-terminated, at most cap bytes) then holds the new text. */
     int (*text_input)(const char *id, const char *label, char *buf, size_t cap, const char *desc);
+
+    /* ---- added after the first ports shipped: a plugin checks size before reading these. */
+    /* Which layout this build's save has: letters, digits, '.', '-', '_' (32 at most). NULL or "": the game's default.
+     * Change it only when this build's saves can't be used by builds that have the old value, or when another port of
+     * the game lays out its saves differently. Plugins must never exchange saves of different formats. */
+    const char *save_format;
 } rp_host;
 
 typedef struct rp_plugin {

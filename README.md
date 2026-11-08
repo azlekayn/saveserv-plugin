@@ -1,20 +1,43 @@
 # saveserv-plugin
 
-SaveServ (the `SaveServ` repository on wingrepo) save sync for recompiled game ports, as a plugin: one
-shared library that adds a **SaveServ** tab to a port's in-game menu and
-keeps the game's saves in sync with your own server.
+Self-hosted save sync for recompiled game ports. There are two parts:
 
-- **For players:** put `saveserv.so` (Linux, Steam Deck) or `saveserv.dll`
+- **A small plugin interface for ports**, [`include/recomp_plugin.h`](include/recomp_plugin.h):
+  a C header (public domain) that gives plugins a menu tab and hooks into the
+  game's saves. It doesn't depend on SaveServ, and other plugins can use it.
+- **SaveServ, its first plugin:** one shared library that adds a **SaveServ**
+  tab to the port's in-game menu and keeps the game's saves in sync with
+  [SaveServ](external/SaveServ), a small server.
+
+There is no central service. Each player runs their own server, on a home
+machine or a NAS, and their saves stay there.
+
+- **For players:** run the server (SaveServ's README), then put `saveserv.so` (Linux, Steam Deck) or `saveserv.dll`
   (Windows) in the `plugins/` folder next to the game. Open the menu, go to
   the SaveServ tab, **Find server** (or type its address), **Pair this
   device**, and type the PIN on the server's website (the + cover). One
   pairing covers every game on the device.
 - **For port maintainers:** support the small C interface in
-  [`include/recomp_plugin.h`](include/recomp_plugin.h): load `plugins/`, give
-  plugins a menu tab drawn with your own rows, and four save hooks.
-  [SPEC.md](SPEC.md) is the contract; [INTEGRATING.md](INTEGRATING.md) walks
-  through it, with XC2 Recomp as the worked example
-  ([`hosts/xc2/`](hosts/xc2)).
+  [`include/recomp_plugin.h`](include/recomp_plugin.h): load `plugins/` (the
+  loader in [`host/`](host) is ready to copy), give plugins a menu tab drawn
+  with your own rows, and four save hooks. [SPEC.md](SPEC.md) is the contract;
+  [INTEGRATING.md](INTEGRATING.md) walks through it, with XC2 Recomp as the
+  worked example ([`hosts/xc2/`](hosts/xc2)).
+
+## Why hooks, rather than syncing the folder?
+
+Syncthing, Ludusavi and similar tools work from outside the game, so they can't
+tell when a save is complete or whether the game has it loaded. A plugin inside
+the port can:
+
+- it uploads after the game finishes a save, not partway through one;
+- it never replaces a save the game is holding, because it only writes before
+  the game reads its saves;
+- a conflict is settled in the game's own menu, with a controller;
+- it needs nothing installed or running beside the game on a Steam Deck.
+
+If you already sync your saves with one of those tools and it works for you,
+you don't need this.
 
 ## What the plugin does
 
@@ -32,6 +55,10 @@ keeps the game's saves in sync with your own server.
 - Carries its own HTTP and TLS (no `curl` or anything else to install);
   glibc 2.31 or newer on Linux.
 - Text in English and Portuguese, following the port's menu language.
+- Stays out of the game's way: a failure inside the plugin is contained, and
+  if the server can't be reached the game plays from its local save.
+- Warns when the server is plain `http://` on a public address. Keep the server
+  on a LAN or VPN, or behind HTTPS (SaveServ's README, "Where it is safe to run").
 
 ## Build
 
@@ -41,7 +68,8 @@ Containers only (podman), nothing installed on the host:
 git submodule update --init
 build/build.sh            # dist/saveserv.so
 build/build.sh windows    # and dist/saveserv.dll
-build/build.sh test       # and the end-to-end test: two devices, a throwaway server
+build/build.sh test       # and the tests: two devices, a throwaway server
+build/build.sh wine       # the Windows build, loaded and synced under Wine
 ```
 
 The Linux build uses the Steam Runtime 3 SDK, so the result runs on any
@@ -52,19 +80,27 @@ current distribution and on the Steam Deck.
 | | |
 |---|---|
 | `include/recomp_plugin.h` | The interface (public domain). Ports copy it. |
+| `host/` | `rp_loader.c` / `.h`: the host side of the interface (public domain). Ports copy it. |
 | `src/lib.rs` | The SaveServ plugin, on the `saveserv` crate (`external/SaveServ`, a submodule). |
-| `tests/` | `test_host.c`, a stand-in port that loads a plugin and clicks its rows; `run.sh`, the end-to-end test. |
+| `tests/` | `test_host.c`, a stand-in port that loads a plugin and clicks its rows; `test_loader.c`, the same for `host/`; `run.sh` and `wine.sh`, the end-to-end tests. |
 | `hosts/xc2/` | XC2 Recomp's integration: the patch, and `build.sh` to rebuild an installed XC2 with it. |
 | `build/` | The build container and script. |
 
 ## Status
 
-| Port | |
+| Port | How | |
+|---|---|---|
+| XC2 Recomp 0.1.11 | Plugin | Working on Linux: `hosts/xc2/`. Windows side written, not yet tried in the game. |
+| Rogue Galaxy Recomp (Linux build) | Plugin | Working on Linux: `src/plugins.cpp` in the RogueGalaxy_Linux_Recomp repository; the page is F1 > Settings > Plugins. Game id `rogue-galaxy`, the memory card folder (`disc/mc0`) as the save. Steam Deck not yet tried. |
+| Pokémon Z-A Recomp | Plugin | Moving from its own SaveServ client to the plugin, with the same server data (INTEGRATING.md). |
+| FFTA Recomp (handheld launcher) | `saveserv` crate | Syncs from its launcher, without the plugin. |
+
+| Platform | |
 |---|---|
-| XC2 Recomp 0.1.11 | Working (Linux): `hosts/xc2/`. Windows side written, not yet tested. |
-| Pokémon Z-A Recomp | To do: replaces its own SaveServ client, same server data (INTEGRATING.md). |
-| Rogue Galaxy Recomp (Linux build) | Working (Linux): `src/plugins.cpp` in the RogueGalaxy_Linux_Recomp repository; the page is F1 > Settings > Plugins. Game id `rogue-galaxy`, the memory card folder (`disc/mc0`) as the save. Steam Deck not yet tried. |
+| Linux, Steam Deck | Built on the Steam Runtime; tested end to end. |
+| Windows | `saveserv.dll` and `host/rp_loader.c` pass a load and a two-device sync under Wine. Not yet tried on Windows itself or in a game. |
+| macOS | Part of the interface, but there is no build of this plugin yet. |
 
 ## License
 
-MIT OR Apache-2.0, except `include/recomp_plugin.h`: public domain (CC0).
+MIT OR Apache-2.0, except `include/recomp_plugin.h` and `host/`: public domain (CC0).

@@ -12,6 +12,7 @@
 //
 // Usage: test_host <plugin.so> <data dir> <save dir> [--files a,b] <commands...>
 #include <dlfcn.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,6 +100,9 @@ int main(int argc, char **argv) {
     h.button = h_button;
     h.toggle = h_toggle;
     h.text_input = h_text_input;
+    h.save_format = getenv("TEST_SAVE_FORMAT");
+    // A port built with the first version of the header, which ended before save_format.
+    if (getenv("TEST_OLD_HOST")) h.size = offsetof(rp_host, save_format);
     P = init(&h);
     if (!P) { fprintf(stderr, "plugin declined\n"); return 2; }
     printf("loaded %s, tab %s\n", P->name, P->tab_label ? P->tab_label : "-");

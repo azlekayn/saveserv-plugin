@@ -31,16 +31,17 @@ Hosts should load at most a handful of plugins and log what they loaded.
 |---|---|
 | `abi`, `size` | `RP_ABI` and `sizeof(rp_host)`. |
 | `port` | The port and its version: `"XC2 Recomp 0.1.11"`. |
-| `game_id` | Short, stable id of the game, the same in every port of the same game: `"xc2"`, `"za"`. Plugins use it as a key (SaveServ: the save's name on the server). Never change it once released. |
+| `game_id` | Short, stable id of the game, the same in every port of the same game: `"xc2"`, `"za"`. Plugins use it as a key (SaveServ: the save's name on the server). Never change it once released. See [Game ids and save formats](#game-ids-and-save-formats). |
 | `game_title` | Human name: `"Xenoblade Chronicles 2"`. |
 | `data_dir` | A folder for this plugin's own files, created by the host. Recommended: `<the port's data folder>/plugin-data/<library name without extension>`. |
 | `save_dir` | The folder holding the game's committed saves. May be `NULL` until the first `saves_released` or `saves_loading`. The host may fill it in later; plugins re-read it. |
-| `save_files` | `NULL`-terminated list of the files in `save_dir` that make up the save (relative, `/` separators). `NULL` means every regular file below `save_dir`. Use it when the folder also holds things that are not the save (backups, settings). |
+| `save_files` | `NULL`-terminated list of the files in `save_dir` that make up the save (relative, `/` separators). `NULL` means every regular file below `save_dir` whose name doesn't start with `.`. Use it when the folder also holds things that are not the save (backups, settings). |
 | `lang` | The menu's language as a BCP 47 tag (`"en"`, `"pt-BR"`), `NULL` for English. Plugins fall back to English. |
 | `log` | One line to the port's log. |
 | `backup_saves` | Optional. The host copies the current save into *its own* backups (where its players restore from). The plugin calls it before it replaces the save with another copy. `NULL`: the plugin keeps its own copy in `data_dir`. |
 | `save_lock`, `save_unlock` | Optional pair. While held, the game does not change `save_dir`, so a plugin can read a consistent save while the game runs. Hold it briefly. `NULL`: the host has no such lock, and calls `saves_committed` only once the game has finished writing. |
 | `heading`, `text`, `button`, `toggle`, `text_input` | The row functions, valid only inside `draw_tab`. See [Rows](#rows). |
+| `save_format` | Which layout this build's save has: letters, digits, `.`, `-`, `_`, at most 32 characters. `NULL` or `""`: the game's default. Added after the first ports shipped, so plugins check `size` before reading it. See [Game ids and save formats](#game-ids-and-save-formats). |
 
 Every string and function pointer stays valid until `shutdown` returns.
 
@@ -79,6 +80,32 @@ So a host calls:
 Writes go through a temporary file renamed over the old one, so a crash
 never leaves a torn save file.
 
+## Game ids and save formats
+
+A plugin that moves saves between devices must only ever give a build a save
+it can read. Two fields decide that:
+
+- `game_id` names the game. Regions and editions share one id when their saves
+  are interchangeable, and get their own (`"mygame-jp"`) when they aren't.
+- `save_format` names the save's layout. Leave it `NULL` until you need it.
+  Set a new value in a release whose saves older builds can't use, or in a
+  port of a game that lays out its saves differently from another port.
+
+Plugins treat each `game_id` and `save_format` pair as a separate save.
+SaveServ stores one as `<game_id>--<save_format>`, so a device on the old format
+and a device on the new one never receive each other's saves. A port that
+changes format and migrates old saves at boot uploads the migrated save as the
+new format's first revision; the old format's history stays on the server.
+
+Ids in use, so a new port of the same game picks the same one:
+
+| `game_id` | Game |
+|---|---|
+| `xc2` | Xenoblade Chronicles 2 |
+| `za` | Pokémon Legends: Z-A |
+| `rogue-galaxy` | Rogue Galaxy |
+| `ffta` | Final Fantasy Tactics Advance |
+
 ## Rows
 
 The host draws rows in its own style: its fonts, scaling, colours and
@@ -115,3 +142,8 @@ only).
 `RP_ABI` changes only for incompatible changes. New fields are added at the
 end of a struct; each side checks the other's `size` before reading a field
 past the ones of ABI 1.
+
+That is a promise to ports: a port built against any version of this header
+keeps working with later plugins, and existing fields keep their position and
+meaning for as long as `RP_ABI` stays 1. A change that can't keep that promise
+raises `RP_ABI`.
