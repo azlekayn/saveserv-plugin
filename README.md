@@ -63,7 +63,7 @@ current distribution and on the Steam Deck.
 |---|---|
 | XC2 Recomp 0.1.11 | Working (Linux): `hosts/xc2/`. Windows side written, not yet tested. |
 | Pokémon Z-A Recomp | To do: replaces its own SaveServ client, same server data (INTEGRATING.md). |
-| Rogue Galaxy Recomp | To do. |
+| Rogue Galaxy Recomp (Linux build) | Working (Linux): `src/plugins.cpp` in the RogueGalaxy_Linux_Recomp repository; the page is F1 > Settings > Plugins. Game id `rogue-galaxy`, the memory card folder (`disc/mc0`) as the save. Steam Deck not yet tried. |
 
 ## License
 
