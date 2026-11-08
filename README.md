@@ -94,14 +94,14 @@ current distribution and on the Steam Deck.
 |---|---|---|
 | XC2 Recomp 0.1.11 | Plugin | Working on Linux: `hosts/xc2/`. Windows side written, not yet tried in the game. |
 | Rogue Galaxy Recomp (Linux build) | Plugin | Working on Linux: `src/plugins.cpp` in the RogueGalaxy_Linux_Recomp repository; the page is F1 > Settings > Plugins. Game id `rogue-galaxy`, the memory card folder (`disc/mc0`) as the save. Steam Deck not yet tried. |
-| Pokémon Z-A Recomp | Plugin | Moving from its own SaveServ client to the plugin, with the same server data (INTEGRATING.md). |
+| Pokémon Z-A Recomp | Plugin | Working on Linux: `runtime/plugins.c` in its repository, replacing its earlier built-in client with the same server data. |
 | FFTA Recomp (handheld launcher) | `saveserv` crate | Syncs from its launcher, without the plugin. |
 
 | Platform | |
 |---|---|
-| Linux, Steam Deck | Built on the Steam Runtime; tested end to end. |
-| Windows | `saveserv.dll` and `host/rp_loader.c` pass a load and a two-device sync under Wine. Not yet tried on Windows itself or in a game. |
-| macOS | Part of the interface, but there is no build of this plugin yet. |
+| Linux, Steam Deck (x86-64) | Built on the Steam Runtime; tested end to end. |
+| Windows 10 or newer (x86-64) | `saveserv.dll` and `host/rp_loader.c` pass a load and a two-device sync under Wine. Not yet tried on Windows itself or in a game. |
+| macOS, ARM | The interface and loader cover macOS, but there is no build of this plugin for either yet. |
 
 ## License
 

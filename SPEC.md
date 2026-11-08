@@ -8,7 +8,9 @@ the port's UI library, it asks the host to draw rows.
 
 The whole interface is one header, [`include/recomp_plugin.h`](include/recomp_plugin.h)
 (public domain; copy it into your port). This document is the contract
-behind it.
+behind it. To add support to a port, start with [INTEGRATING.md](INTEGRATING.md);
+[`host/rp_loader.c`](host/rp_loader.c) implements the host's side of Loading
+below.
 
 ## Loading
 
@@ -36,7 +38,7 @@ Hosts should load at most a handful of plugins and log what they loaded.
 | `data_dir` | A folder for this plugin's own files, created by the host. Recommended: `<the port's data folder>/plugin-data/<library name without extension>`. |
 | `save_dir` | The folder holding the game's committed saves. May be `NULL` until the first `saves_released` or `saves_loading`. The host may fill it in later; plugins re-read it. |
 | `save_files` | `NULL`-terminated list of the files in `save_dir` that make up the save (relative, `/` separators). `NULL` means every regular file below `save_dir` whose name doesn't start with `.`. Use it when the folder also holds things that are not the save (backups, settings). |
-| `lang` | The menu's language as a BCP 47 tag (`"en"`, `"pt-BR"`), `NULL` for English. Plugins fall back to English. |
+| `lang` | The menu's language as a BCP 47 tag (`"en"`, `"pt-BR"`), `NULL` for English. Plugins may read it once, at load, and fall back to English. |
 | `log` | One line to the port's log. |
 | `backup_saves` | Optional. The host copies the current save into *its own* backups (where its players restore from). The plugin calls it before it replaces the save with another copy. `NULL`: the plugin keeps its own copy in `data_dir`. |
 | `save_lock`, `save_unlock` | Optional pair. While held, the game does not change `save_dir`, so a plugin can read a consistent save while the game runs. Hold it briefly. `NULL`: the host has no such lock, and calls `saves_committed` only once the game has finished writing. |
@@ -54,7 +56,7 @@ Every string and function pointer stays valid until `shutdown` returns.
 | `tab_label` | | The menu tab's name; `NULL` for no tab. |
 | `draw_tab()` | UI thread, each frame the tab is shown | Draws the tab's rows. Must not block. |
 | `saves_released()` | Any thread | The game does not hold its saves: a start screen opened, or the game stopped. May return before its work is done. |
-| `saves_loading()` | The thread that starts the game | The game is about to read its saves. Returns once `save_dir` is final. May block for a few seconds (the plugin keeps it short, for example by not waiting on a server that just failed to answer). |
+| `saves_loading()` | The thread that starts the game | The game is about to read its saves. Returns once `save_dir` is final. May block while it works, so hosts don't call it on a render thread. Plugins keep it short, for example by not waiting on a server that just failed to answer. |
 | `saves_committed()` | Any thread | The game finished writing a save. Returns at once. |
 | `shutdown(max_ms)` | Before a normal exit | Finish pending work (the last upload) for at most `max_ms`, then stop. |
 | `attention()` | Any thread, polled | Optional, may be `NULL`. Returns `NULL` while nothing needs the player, otherwise one short line in the menu's language saying what does, such as a save conflict to settle. Valid until the next call; returns at once. When it goes from `NULL` to a message, the host takes the player to this plugin's tab, once, at the first moment it can, and may show the line: a start screen switches to the tab, a port that boots straight into the game shows a notice pointing to it. Added after the first ports shipped, so hosts check `size` before reading it. |
@@ -123,6 +125,8 @@ descriptions; may be `NULL`.
 | `toggle(id, label, on, desc)` | An on / off row; the plugin keeps the state. Returns 1 on the frame it's flipped. |
 | `text_input(id, label, buf, cap, desc)` | A row showing `buf`. Activating it lets the user edit the text (a text field, and the on-screen keyboard where there is one). Returns 1 on the frame the user confirms; `buf` then holds the new text, NUL-terminated, at most `cap` bytes. |
 
+Strings passed to a row function, and `buf`, are valid only during that call. `value` and `desc` may be `NULL` or empty. `id` is a key: hosts never display it.
+
 A host built on Dear ImGui maps these onto whatever row helpers its menu
 already has. `text_input` is the only one that needs something new in most
 menus: a popup with `ImGui::InputText`, plus typed characters
@@ -137,6 +141,24 @@ may block the thread starting the game. Everything else returns at once;
 plugins do their network work on their own threads. The host's own functions
 may be called from any thread, except the row functions (inside `draw_tab`
 only).
+
+## Writing a plugin
+
+A plugin is a shared library exporting `recomp_plugin_init`
+([`tests/fake_plugin.c`](tests/fake_plugin.c) is about the smallest one).
+It runs inside someone's game, so:
+
+- Check `host->abi == RP_ABI` and `host->size >= RP_HOST_MIN_SIZE`, and return
+  `NULL` if not. Check `size` before reading a field added later.
+- Follow [the save rule](#the-save-rule), and treat each `game_id` and
+  `save_format` pair as a separate save.
+- Never block in `draw_tab`, `saves_committed` or `attention`. Do network work
+  on your own threads.
+- Never let a crash or an exception cross into the host. In Rust, build with
+  unwinding panics and catch them at every exported function.
+- Never touch the host's UI library. Draw with the row functions.
+- Write only in `data_dir`, and in `save_dir` as the save rule allows. Replace
+  files through a temporary file renamed over the old one.
 
 ## Versioning
 
