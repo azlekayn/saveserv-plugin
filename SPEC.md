@@ -1,0 +1,117 @@
+# Recomp plugin interface, ABI 1
+
+A small C interface that lets a recompiled game port (the *host*) load
+*plugins*: shared libraries that add a tab to the port's in-game menu and hear
+about the game's saves. One plugin binary works in every port that implements
+it, whatever menu library or version the port uses: the plugin never touches
+the port's UI library, it asks the host to draw rows.
+
+The whole interface is one header, [`include/recomp_plugin.h`](include/recomp_plugin.h)
+(public domain; copy it into your port). This document is the contract
+behind it.
+
+## Loading
+
+1. At start, before the game first reads its saves, the host looks in
+   `plugins/` next to its executable for `*.so` (Linux), `*.dll` (Windows) or
+   `*.dylib` (macOS).
+2. For each, it loads the library and looks up `recomp_plugin_init`
+   (`RP_INIT_SYMBOL`). A library without it is not a plugin: log it and skip it.
+3. It calls `recomp_plugin_init(&host)` with an `rp_host` (below). The plugin
+   returns an `rp_plugin`, or `NULL` to stay inactive (another ABI, a game it
+   doesn't support). The host checks `p->abi == RP_ABI` and
+   `p->size >= sizeof(rp_plugin)`.
+4. Each plugin gets its own `rp_host`, because `data_dir` differs (see below).
+
+Hosts should load at most a handful of plugins and log what they loaded.
+
+## `rp_host`: what the host provides
+
+| Field | |
+|---|---|
+| `abi`, `size` | `RP_ABI` and `sizeof(rp_host)`. |
+| `port` | The port and its version: `"XC2 Recomp 0.1.11"`. |
+| `game_id` | Short, stable id of the game, the same in every port of the same game: `"xc2"`, `"za"`. Plugins use it as a key (SaveServ: the save's name on the server). Never change it once released. |
+| `game_title` | Human name: `"Xenoblade Chronicles 2"`. |
+| `data_dir` | A folder for this plugin's own files, created by the host. Recommended: `<the port's data folder>/plugin-data/<library name without extension>`. |
+| `save_dir` | The folder holding the game's committed saves. May be `NULL` until the first `saves_released` or `saves_loading`. The host may fill it in later; plugins re-read it. |
+| `save_files` | `NULL`-terminated list of the files in `save_dir` that make up the save (relative, `/` separators). `NULL` means every regular file below `save_dir`. Use it when the folder also holds things that are not the save (backups, settings). |
+| `lang` | The menu's language as a BCP 47 tag (`"en"`, `"pt-BR"`), `NULL` for English. Plugins fall back to English. |
+| `log` | One line to the port's log. |
+| `backup_saves` | Optional. The host copies the current save into *its own* backups (where its players restore from). The plugin calls it before it replaces the save with another copy. `NULL`: the plugin keeps its own copy in `data_dir`. |
+| `save_lock`, `save_unlock` | Optional pair. While held, the game does not change `save_dir`, so a plugin can read a consistent save while the game runs. Hold it briefly. `NULL`: the host has no such lock, and calls `saves_committed` only once the game has finished writing. |
+| `heading`, `text`, `button`, `toggle`, `text_input` | The row functions, valid only inside `draw_tab`. See [Rows](#rows). |
+
+Every string and function pointer stays valid until `shutdown` returns.
+
+## `rp_plugin`: what the plugin provides
+
+| Field | Called | |
+|---|---|---|
+| `abi`, `size` | | `RP_ABI` and `sizeof(rp_plugin)`. |
+| `name` | | `"SaveServ"`, for the log. |
+| `tab_label` | | The menu tab's name; `NULL` for no tab. |
+| `draw_tab()` | UI thread, each frame the tab is shown | Draws the tab's rows. Must not block. |
+| `saves_released()` | Any thread | The game does not hold its saves: a start screen opened, or the game stopped. May return before its work is done. |
+| `saves_loading()` | The thread that starts the game | The game is about to read its saves. Returns once `save_dir` is final. May block for a few seconds (the plugin keeps it short, for example by not waiting on a server that just failed to answer). |
+| `saves_committed()` | Any thread | The game finished writing a save. Returns at once. |
+| `shutdown(max_ms)` | Before a normal exit | Finish pending work (the last upload) for at most `max_ms`, then stop. |
+
+### The save rule
+
+A plugin may **write** to `save_dir` only between `saves_released` (or
+start-up) and `saves_loading`. While the game runs it holds the save in
+memory and would overwrite any change with its next save, or read a file
+half-replaced. While the game runs, plugins only read.
+
+So a host calls:
+
+- `saves_released` whenever the game lets go of its saves: a launcher's start
+  screen opening, the game stopping and returning to it. A port that boots
+  straight into the game and frees its saves only at exit never calls it.
+- `saves_loading` once per game start, before the first read of the save.
+  Hooking the port's save-mount set-up is the usual place.
+- `saves_committed` after each save: the port's commit, or (a port that
+  can't hook writes) after polling sees the save folder change and settle.
+- `shutdown` on the clean exit paths (window closed, the game quitting),
+  after the port's own last save is on disk.
+
+Writes go through a temporary file renamed over the old one, so a crash
+never leaves a torn save file.
+
+## Rows
+
+The host draws rows in its own style: its fonts, scaling, colours and
+controller navigation. Each call is one row, top to bottom. `id` identifies
+an interactive row: unique on the tab and stable across frames (the host uses
+it for focus). `desc` is the row's help text, shown where the host shows
+descriptions; may be `NULL`.
+
+| Function | |
+|---|---|
+| `heading(text)` | A group title. |
+| `text(text, warn)` | A wrapped paragraph; `warn` in the warning colour. |
+| `button(id, label, value, desc)` | An action row; `value` on its right. Returns 1 on the frame it's activated (A, Enter, a click). |
+| `toggle(id, label, on, desc)` | An on / off row; the plugin keeps the state. Returns 1 on the frame it's flipped. |
+| `text_input(id, label, buf, cap, desc)` | A row showing `buf`. Activating it lets the user edit the text (a text field, and the on-screen keyboard where there is one). Returns 1 on the frame the user confirms; `buf` then holds the new text, NUL-terminated, at most `cap` bytes. |
+
+A host built on Dear ImGui maps these onto whatever row helpers its menu
+already has. `text_input` is the only one that needs something new in most
+menus: a popup with `ImGui::InputText`, plus typed characters
+(`SDL_EVENT_TEXT_INPUT` / `WM_CHAR`) forwarded to `io.AddInputCharacter`, and
+`SDL_StartTextInput` while the field has the keyboard (that brings up the
+Steam Deck's keyboard).
+
+## Threads
+
+`draw_tab` runs on the host's UI thread inside its frame. `saves_loading`
+may block the thread starting the game. Everything else returns at once;
+plugins do their network work on their own threads. The host's own functions
+may be called from any thread, except the row functions (inside `draw_tab`
+only).
+
+## Versioning
+
+`RP_ABI` changes only for incompatible changes. New fields are added at the
+end of a struct; each side checks the other's `size` before reading a field
+past the ones of ABI 1.

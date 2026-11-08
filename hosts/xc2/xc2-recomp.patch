@@ -1,0 +1,833 @@
+diff --git a/runtime/boot.c b/runtime/boot.c
+index 257b332..31a428e 100644
+--- a/runtime/boot.c
++++ b/runtime/boot.c
+@@ -13,6 +13,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include "plugins.h"
+ #include "cfg.h"
+ #include "cheats.h"
+ #include "fs.h"
+@@ -378,6 +379,7 @@ static void prewarm_main(void *arg) {
+ 
+ void rt_boot(void) {
+     check_npdm();
++    plugins_load();   // before the guest: a plugin hears about the saves before the game's first save mount
+     if (!rt_config()->shot) vk_pipeline_async_enable();   // a --shot image must not depend on build timing
+     // Shaders and pipelines recorded in earlier runs are made ready while the modules load; the guest waits for them.
+     PlatThread *warm = plat_thread_new(prewarm_main, NULL, "prewarm");
+diff --git a/runtime/fs_host.c b/runtime/fs_host.c
+index 8469572..2e63cad 100644
+--- a/runtime/fs_host.c
++++ b/runtime/fs_host.c
+@@ -27,6 +27,7 @@
+ #include "host.h"
+ #include "mods.h"
+ #include "platform/platform.h"
++#include "plugins.h"
+ #include "prompts.h"
+ #include "romfs_path.h"
+ 
+@@ -282,40 +283,52 @@ static int copy_tree(const char *src, const char *dst, const char *base, int dur
+ 
+ static int name_cmp(const void *a, const void *b) { return strcmp(a, b); }
+ 
+-// Move old to save-backup/<UTC time> and delete all backups but the newest SAVE_BACKUPS.
+-static void rotate_backup(void) {
+-    if (!exists(old_root)) return;
++// Delete all backups but the newest SAVE_BACKUPS (their names start with the UTC time, so they sort by it).
++static void prune_backups(void) {
++    static char names[64][64];
++    int n = 0;
++    Listing l;
++    list_dir(backup_root, &l);
++    for (int i = 0; i < l.n; i++)
++        if (l.e[i].kind == PLAT_FS_DIR && l.e[i].name[0] >= '0' && l.e[i].name[0] <= '9' && strlen(l.e[i].name) < 64 &&
++            n < 64)
++            strcpy(names[n++], l.e[i].name);
++    listing_free(l.e, l.n);
++    qsort(names, (size_t)n, sizeof *names, name_cmp);
++    for (int i = 0; i + SAVE_BACKUPS < n; i++) {
++        char *p = join(backup_root, names[i]);
++        remove_tree(p);
++        free(p);
++    }
++}
++
++// save-backup/<UTC time>[-tag] that does not exist yet, malloc'd.
++static char *backup_name(const char *tag) {
+     uint64_t ns = plat_unix_time_ns();
+     struct tm t;
+     plat_gmtime((int64_t)(ns / 1000000000u), &t);
+-    char name[48], *dst = NULL;
++    char name[64], *dst = NULL;
+     for (int k = 0; !dst || exists(dst); k++) {
+         free(dst);
+         int n = snprintf(name, sizeof name, "%04d%02d%02d-%02d%02d%02d-%03u", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+                          t.tm_hour, t.tm_min, t.tm_sec, (unsigned)(ns / 1000000u % 1000u));
+-        if (k) snprintf(name + n, sizeof name - (size_t)n, "-%d", k);
++        if (k) n += snprintf(name + n, sizeof name - (size_t)n, "-%d", k);
++        if (tag) snprintf(name + n, sizeof name - (size_t)n, "-%s", tag);
+         dst = join(backup_root, name);
+     }
++    return dst;
++}
++
++// Move old to save-backup/<UTC time> and delete all backups but the newest SAVE_BACKUPS.
++static void rotate_backup(void) {
++    if (!exists(old_root)) return;
++    char *dst = backup_name(NULL);
+     if (move_dir(old_root, dst)) {
+         rt_log("fs: cannot move the replaced save to save-backup; deleted");
+         remove_tree(old_root);
+     }
+     free(dst);
+-    static char names[64][48];
+-    int n = 0;
+-    Listing l;
+-    list_dir(backup_root, &l);
+-    for (int i = 0; i < l.n; i++)
+-        if (l.e[i].kind == PLAT_FS_DIR && l.e[i].name[0] >= '0' && l.e[i].name[0] <= '9' && strlen(l.e[i].name) < 48 &&
+-            n < 64)
+-            strcpy(names[n++], l.e[i].name);
+-    listing_free(l.e, l.n);
+-    qsort(names, (size_t)n, sizeof *names, name_cmp);
+-    for (int i = 0; i + SAVE_BACKUPS < n; i++) {
+-        char *p = join(backup_root, names[i]);
+-        remove_tree(p);
+-        free(p);
+-    }
++    prune_backups();
+ }
+ 
+ // Startup: finish or roll back an interrupted Commit and drop uncommitted changes (the rule above).
+@@ -392,6 +405,36 @@ static uint32_t save_commit_locked(void) {
+     return 0;
+ }
+ 
++// ---- for port plugins (plugins.c, recomp_plugin.h)
++// While held, no Commit changes the committed save: a plugin reads a whole save, never half of two.
++void fs_save_lock(void) { plat_mutex_lock(&tx_lock); }
++void fs_save_unlock(void) { plat_mutex_unlock(&tx_lock); }
++
++// A copy of the committed save in save-backup/<UTC time>-<reason> (one of the SAVE_BACKUPS kept), before a plugin
++// replaces it with another device's.
++void fs_save_backup(const char *reason) {
++    char tag[24] = "plugin";
++    if (reason && *reason) {
++        size_t n = 0;
++        for (; reason[n] && n < sizeof tag - 1; n++)
++            tag[n] = (reason[n] >= 'a' && reason[n] <= 'z') || (reason[n] >= '0' && reason[n] <= '9') ? reason[n] : '-';
++        tag[n] = 0;
++    }
++    plat_mutex_lock(&tx_lock);
++    char *dst = backup_name(tag);
++    int n = 0, linked = 0;
++    uint64_t bytes = 0;
++    if (!exists(save_root) || copy_tree(save_root, dst, NULL, 1, &n, &linked, &bytes)) {
++        if (exists(save_root)) rt_log("fs: backup of the save before a plugin's change failed");
++        remove_tree(dst);
++    } else {
++        rt_log("fs: save backed up to %s (%d files) before a plugin's change", dst, n);
++        prune_backups();
++    }
++    free(dst);
++    plat_mutex_unlock(&tx_lock);
++}
++
+ // The background commit: commit_pending from the game's Commit until the thread has run save_commit_locked.
+ static PlatMutex pend_lock = PLAT_MUTEX_INIT;
+ static PlatCond pend_cv = PLAT_COND_INIT;
+@@ -415,6 +458,7 @@ static uint32_t commit_run(void) {
+     commit_pending = 0;
+     plat_mutex_unlock(&pend_lock);
+     plat_cond_broadcast(&pend_cv);
++    if (!r) plugins_saves_committed();
+     return r;
+ }
+ 
+@@ -462,6 +506,7 @@ static void storage_init(void *param) {
+     snprintf(old_root, sizeof old_root, "%s/old", tx_root);
+     save_recover();   // before save_root is created: an absent save_root means a commit to complete
+     make_dirs(save_root);
++    plugins_saves_loading(save_root);   // nothing has read the save yet: a plugin may bring another device's
+     snprintf(p, sizeof p, "%s/temp", profile);
+     remove_tree(p);
+     make_dirs(p);
+diff --git a/runtime/gfx_present.c b/runtime/gfx_present.c
+index fcbb226..532d5db 100644
+--- a/runtime/gfx_present.c
++++ b/runtime/gfx_present.c
+@@ -17,6 +17,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include "plugins.h"
+ #include "cfg.h"
+ #include "flight.h"
+ #include "fs.h"
+@@ -59,6 +60,7 @@ void gfx_window_focus_changed(int in) {
+ void gfx_window_closed(void) {
+     rt_log("gfx: window closed; exiting");
+     fs_save_flush();
++    plugins_shutdown(4000);   // a plugin sends the last save (plugins.h)
+     vk_pipeline_save();
+     prof_write();   // plat_exit runs no atexit handlers
+     plat_exit(0);
+diff --git a/runtime/gfx_window_sdl.c b/runtime/gfx_window_sdl.c
+index 4807665..f045f7a 100644
+--- a/runtime/gfx_window_sdl.c
++++ b/runtime/gfx_window_sdl.c
+@@ -204,10 +204,17 @@ static void window_main(void *arg) {
+     }
+     plat_event_set(&g_video_ready);
+     if (!g_video_ok) return;
++    int text_on = 0;   // SDL text input running for a text field of the menu (menu_text_wanted)
+     for (;;) {
+         SDL_Event e;
+         if (SDL_WaitEventTimeout(&e, 100)) handle(&e);
+         else input_sdl_idle();   // a cursor change requested from another thread meanwhile
++        int want = menu_is_open() && menu_text_wanted();
++        if (want != text_on && g_win) {
++            if (want) SDL_StartTextInput(g_win);
++            else SDL_StopTextInput(g_win);
++            text_on = want;
++        }
+     }
+ }
+ 
+diff --git a/runtime/plugins.c b/runtime/plugins.c
+new file mode 100644
+index 0000000..6ddcbb0
+--- /dev/null
++++ b/runtime/plugins.c
+@@ -0,0 +1,166 @@
++// Port plugins (plugins.h, recomp_plugin.h): shared libraries in plugins/ next to the executable, loaded once at boot.
++// Each gets an rp_host of its own (its data folder is <profile>/plugin-data/<file name without extension>) and, if its
++// recomp_plugin_init returns an rp_plugin, a tab in the in-game menu and the save hooks. A library that is not a plugin,
++// was built for another ABI or declines is closed again and logged.
++//
++// The save hooks: saves_loading from fs_host.c's storage set-up, once, before the game's first save mount (the plugin may
++// replace the committed save then: nothing has read it yet); saves_committed after each completed Commit; shutdown when
++// the window closes or the game exits (gfx_present.c, svc.c), after the last Commit is on disk. XC2 has no start screen
++// and frees its saves only at exit, so saves_released is never called.
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "host.h"
++#include "platform/platform.h"
++#include "plugins.h"
++#include "recomp_plugin.h"
++#include "ui_text.h"
++
++void fs_save_lock(void);                  // fs_host.c
++void fs_save_unlock(void);
++void fs_save_backup(const char *reason);
++
++enum { MAX_PLUGINS = 8 };
++
++static struct {
++    const rp_plugin *p;
++    rp_host host;
++    char name[64];         // the file name without its extension
++    char data_dir[1100];
++} g[MAX_PLUGINS];
++static int g_n;
++static char g_port[96];
++static char g_save_dir[1100];
++static const char *g_lang;
++
++static void host_log(const char *msg) { rt_log("plugin: %s", msg ? msg : ""); }
++
++static int has_suffix(const char *s, const char *suffix) {
++    size_t a = strlen(s), b = strlen(suffix);
++    return a > b && !strcmp(s + a - b, suffix);
++}
++
++#ifdef _WIN32
++#define LIB_SUFFIX ".dll"
++#else
++#define LIB_SUFFIX ".so"
++#endif
++
++static void load_one(const char *dir, const char *file) {
++    if (g_n == MAX_PLUGINS) {
++        rt_log("plugins: more than %d; %s left out", MAX_PLUGINS, file);
++        return;
++    }
++    char name[64];
++    snprintf(name, sizeof name, "%.*s", (int)(strlen(file) - strlen(LIB_SUFFIX)), file);
++    for (int i = 0; i < g_n; i++)
++        if (!strcmp(g[i].name, name)) return;
++    char path[1200];
++    if (snprintf(path, sizeof path, "%s/%s", dir, file) >= (int)sizeof path) return;
++    void *lib = plat_lib_open(path);
++    if (!lib) {
++        rt_log("plugins: %s: cannot be loaded", path);
++        return;
++    }
++    rp_init_fn init = (rp_init_fn)plat_lib_sym(lib, RP_INIT_SYMBOL);
++    if (!init) {
++        rt_log("plugins: %s: no %s, not a plugin", file, RP_INIT_SYMBOL);
++        return;   // left loaded: closing a library that ran its constructors is not always safe
++    }
++    int k = g_n;
++    snprintf(g[k].name, sizeof g[k].name, "%s", name);
++    snprintf(g[k].data_dir, sizeof g[k].data_dir, "%s/plugin-data/%s", rt_config()->profile, name);
++    plat_file_mkdir_p(g[k].data_dir);
++    rp_host *h = &g[k].host;
++    memset(h, 0, sizeof *h);
++    h->abi = RP_ABI;
++    h->size = sizeof *h;
++    h->port = g_port;
++    h->game_id = "xc2";
++    h->game_title = "Xenoblade Chronicles 2";
++    h->data_dir = g[k].data_dir;
++    h->save_dir = g_save_dir[0] ? g_save_dir : NULL;
++    h->save_files = NULL;   // the whole save folder
++    h->lang = g_lang;
++    h->log = host_log;
++    h->backup_saves = fs_save_backup;
++    h->save_lock = fs_save_lock;
++    h->save_unlock = fs_save_unlock;
++    h->heading = plugin_ui_heading;
++    h->text = plugin_ui_text;
++    h->button = plugin_ui_button;
++    h->toggle = plugin_ui_toggle;
++    h->text_input = plugin_ui_text_input;
++    const rp_plugin *p = init(h);
++    if (!p || p->abi != RP_ABI || p->size < sizeof(rp_plugin)) {
++        rt_log("plugins: %s declined to load (or was built for another plugin ABI)", file);
++        return;
++    }
++    g[k].p = p;
++    g_n++;
++    rt_log("plugins: %s loaded (%s)", p->name ? p->name : name, path);
++}
++
++static int list_cb(const char *name, int kind, uint64_t size, void *ctx) {
++    (void)size;
++    if (kind == PLAT_FS_FILE && has_suffix(name, LIB_SUFFIX)) load_one(ctx, name);
++    return 1;
++}
++
++void plugins_load(void) {
++    char exe[1024], dir[1100];
++    if (!plat_exe_path(exe, sizeof exe)) return;
++    char *slash = strrchr(exe, '/'), *back = strrchr(exe, '\\');
++    if (back > slash) slash = back;
++    if (!slash) return;
++    *slash = 0;
++    snprintf(dir, sizeof dir, "%s/plugins", exe);
++    snprintf(g_port, sizeof g_port, "XC2 Recomp %s", rt_port_version);
++    g_lang = menu_text_lang();
++    if (!plat_dir_exists(dir)) return;
++    plat_fs_list(dir, list_cb, dir);
++    rt_log("plugins: %d loaded from %s", g_n, dir);
++}
++
++int plugins_tab_count(void) {
++    int n = 0;
++    for (int i = 0; i < g_n; i++) n += g[i].p->tab_label && g[i].p->draw_tab;
++    return n;
++}
++
++static int tab_owner(int i) {
++    for (int k = 0; k < g_n; k++)
++        if (g[k].p->tab_label && g[k].p->draw_tab && !i--) return k;
++    return -1;
++}
++
++const char *plugins_tab_label(int i) {
++    int k = tab_owner(i);
++    return k < 0 ? "" : g[k].p->tab_label;
++}
++
++void plugins_draw_tab(int i) {
++    int k = tab_owner(i);
++    if (k >= 0) g[k].p->draw_tab();
++}
++
++void plugins_saves_loading(const char *save_dir) {
++    snprintf(g_save_dir, sizeof g_save_dir, "%s", save_dir);
++    for (int i = 0; i < g_n; i++) {
++        g[i].host.save_dir = g_save_dir;
++        if (g[i].p->saves_loading) g[i].p->saves_loading();
++    }
++}
++
++void plugins_saves_committed(void) {
++    for (int i = 0; i < g_n; i++)
++        if (g[i].p->saves_committed) g[i].p->saves_committed();
++}
++
++void plugins_shutdown(int max_ms) {
++    static volatile int32_t done;
++    if (plat_xchg32(&done, 1)) return;
++    for (int i = 0; i < g_n; i++)
++        if (g[i].p->shutdown) g[i].p->shutdown(max_ms);
++}
+diff --git a/runtime/plugins.h b/runtime/plugins.h
+new file mode 100644
+index 0000000..f82f3aa
+--- /dev/null
++++ b/runtime/plugins.h
+@@ -0,0 +1,35 @@
++// Port plugins (plugins.c, recomp_plugin.h): shared libraries the port loads at start, such as SaveServ's save sync.
++// Each adds a tab to the in-game menu (ui/plugin_rows.cpp draws its rows in the menu's own style) and hears about the
++// game's saves (fs_host.c).
++#pragma once
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Once, at boot before the guest starts: every plugin in plugins/ next to the executable (*.so on Linux, *.dll on
++// Windows).
++void plugins_load(void);
++
++int plugins_tab_count(void);
++const char *plugins_tab_label(int i);
++void plugins_draw_tab(int i);   // the menu's present path, inside the tab's page (option_rows)
++
++// fs_host.c: the committed save folder before the game first reads it (may block a few seconds), and after each
++// completed Commit.
++void plugins_saves_loading(const char *save_dir);
++void plugins_saves_committed(void);
++// Before the process exits: the plugins finish for at most max_ms.
++void plugins_shutdown(int max_ms);
++
++// ui/plugin_rows.cpp: the host's row functions of recomp_plugin.h.
++void plugin_ui_heading(const char *text);
++void plugin_ui_text(const char *text, int warn);
++int plugin_ui_button(const char *id, const char *label, const char *value, const char *desc);
++int plugin_ui_toggle(const char *id, const char *label, int on, const char *desc);
++int plugin_ui_text_input(const char *id, const char *label, char *buf, size_t cap, const char *desc);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/runtime/recomp_plugin.h b/runtime/recomp_plugin.h
+new file mode 100644
+index 0000000..e346023
+--- /dev/null
++++ b/runtime/recomp_plugin.h
+@@ -0,0 +1,106 @@
++/* recomp_plugin.h: menu tabs and save hooks for recompiled game ports. ABI 1.
++ *
++ * A port (the host) loads every shared library in its plugins folder (plugins/ next to the executable: *.so on Linux,
++ * *.dll on Windows, *.dylib on macOS) and calls its recomp_plugin_init with an rp_host. The plugin returns an
++ * rp_plugin, or NULL to stay unloaded. The host then:
++ *   - shows draw_tab's rows where it fits: a tab named tab_label in its in-game menu, a panel on a start screen;
++ *   - calls saves_released while the game does not hold its saves (a start screen opened, the game stopped), and
++ *     saves_loading just before the game reads them; in between the plugin must not change save_dir;
++ *   - calls saves_committed after each save the game completes;
++ *   - calls shutdown when the process exits normally.
++ *
++ * The plugin never touches the host's UI library: it draws through the row functions of rp_host, which the host
++ * renders in its own style, so its controller navigation, fonts and scaling apply. That keeps one plugin binary usable
++ * in ports with different Dear ImGui versions, or with no ImGui at all.
++ *
++ * Versioning: abi changes only for incompatible changes. New fields are added at the end of a struct; each side checks
++ * the other's size before reading a field past the ones listed here.
++ *
++ * Threads: draw_tab runs on the host's UI thread, inside its frame, and must not block. saves_loading runs on the
++ * thread that starts the game and may block (a few seconds at most). The other hooks may come from any host thread
++ * and return at once, except shutdown. The host's functions may be called from any thread, except the row functions
++ * (draw_tab only).
++ *
++ * Strings are UTF-8. Every pointer in rp_host stays valid until shutdown returns.
++ *
++ * Public domain (CC0); copy it into your port.
++ */
++#ifndef RECOMP_PLUGIN_H
++#define RECOMP_PLUGIN_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define RP_ABI 1
++#define RP_INIT_SYMBOL "recomp_plugin_init"
++
++#if defined(_WIN32)
++#define RP_EXPORT __declspec(dllexport)
++#else
++#define RP_EXPORT __attribute__((visibility("default")))
++#endif
++
++typedef struct rp_host {
++    uint32_t abi;               /* RP_ABI the host was built with */
++    uint32_t size;              /* sizeof(rp_host) in the host */
++    const char *port;           /* the port and its version: "XC2 Recomp 0.1.11" */
++    const char *game_id;        /* short stable id of the game, the same in every port of it: "xc2" */
++    const char *game_title;     /* "Xenoblade Chronicles 2" */
++    const char *data_dir;       /* a folder for this plugin's own files, created by the host */
++    /* The game's committed save folder; may be NULL until the first saves_released or saves_loading. The plugin
++     * writes to it (a temporary file renamed over the old one) only between saves_released and saves_loading. */
++    const char *save_dir;
++    /* The files of save_dir that make up the save, relative to it with '/' separators, NULL-terminated; the rest of the
++     * folder is not the plugin's. NULL: every regular file below save_dir whose name does not start with '.'. */
++    const char *const *save_files;
++    const char *lang;           /* the menu's language, a BCP 47 tag ("en", "pt-BR"); NULL: English */
++
++    void (*log)(const char *msg);
++    /* Before the plugin replaces the save with another copy: the host keeps the current one in its own backups (where
++     * its players restore saves from). reason: a word for the backup's name ("sync"). NULL: the plugin keeps a copy
++     * in data_dir itself. */
++    void (*backup_saves)(const char *reason);
++
++    /* While held, the game does not change save_dir, so the plugin can read a consistent save while the game runs.
++     * Hold it briefly: a save the game makes meanwhile waits. NULL (both): the host has no such lock and calls
++     * saves_committed only once the game has finished writing. */
++    void (*save_lock)(void);
++    void (*save_unlock)(void);
++
++    /* ---- menu rows, inside draw_tab only. id: unique on the tab, stable across frames. desc: the row's help text,
++     * shown where the host shows descriptions (NULL for none). */
++    void (*heading)(const char *text);
++    void (*text)(const char *text, int warn);            /* warn: in the host's warning colour */
++    /* A row that runs an action; value is shown on its right ("" or NULL for none). 1 on the frame it is activated. */
++    int (*button)(const char *id, const char *label, const char *value, const char *desc);
++    /* An on / off row; the plugin keeps the state. 1 on the frame it is flipped. */
++    int (*toggle)(const char *id, const char *label, int on, const char *desc);
++    /* A row showing buf; activating it lets the user edit the text (the host's text field, an on-screen keyboard on a
++     * handheld). 1 on the frame the user confirms: buf (NUL-terminated, at most cap bytes) then holds the new text. */
++    int (*text_input)(const char *id, const char *label, char *buf, size_t cap, const char *desc);
++} rp_host;
++
++typedef struct rp_plugin {
++    uint32_t abi;               /* RP_ABI the plugin was built with */
++    uint32_t size;              /* sizeof(rp_plugin) in the plugin */
++    const char *name;           /* "SaveServ" */
++    const char *tab_label;      /* the menu tab's name; NULL: no tab */
++    void (*draw_tab)(void);
++    void (*saves_released)(void);   /* may return before its work is done */
++    void (*saves_loading)(void);    /* returns once save_dir is final; may block a few seconds */
++    void (*saves_committed)(void);  /* returns at once */
++    void (*shutdown)(int max_ms);   /* finishes pending work for at most max_ms, then stops */
++} rp_plugin;
++
++/* Exported by the plugin as RP_INIT_SYMBOL. NULL: not loaded (wrong abi, unsupported game). */
++typedef const rp_plugin *(*rp_init_fn)(const rp_host *host);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* RECOMP_PLUGIN_H */
+diff --git a/runtime/svc.c b/runtime/svc.c
+index 1f842af..ca970f5 100644
+--- a/runtime/svc.c
++++ b/runtime/svc.c
+@@ -6,6 +6,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ 
++#include "plugins.h"
+ #include "fs.h"
+ #include "host.h"
+ #include "kernel.h"
+@@ -215,6 +216,7 @@ static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
+         char at[160];
+         rt_log("guest ExitProcess at %s; exiting", ldr_describe(pc, at, sizeof at));
+         fs_save_flush();
++        plugins_shutdown(4000);
+         vk_pipeline_save();
+         prof_write();
+         fflush(NULL);
+diff --git a/runtime/ui/menu.cpp b/runtime/ui/menu.cpp
+index d7f7d83..2bf4c71 100644
+--- a/runtime/ui/menu.cpp
++++ b/runtime/ui/menu.cpp
+@@ -45,6 +45,11 @@ extern const char rt_port_version[];
+ #include "mods.h"
+ }
+ void tab_cheats(float scale);   // ui/cheats_tab.cpp
++bool plugin_ui_modal(void);     // ui/plugin_rows.cpp
++void plugin_ui_after_page(float scale);
++extern "C" {
++#include "plugins.h"
++}
+ 
+ // Roboto Medium (Apache-2.0, ui/fonts/LICENSE-Roboto.txt) with Latin and Cyrillic glyphs.
+ #pragma clang diagnostic push
+@@ -85,7 +90,7 @@ extern "C" void menu_toggle(void) {
+ }
+ 
+ // ---- events from the window adapter, queued while the menu is open; the present path hands them to ImGui
+-enum { EV_KEY, EV_POS, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_MAX = 256 };
++enum { EV_KEY, EV_POS, EV_BUTTON, EV_WHEEL, EV_FOCUS, EV_CHAR, EV_MAX = 256 };
+ struct Ev { int type, a, b; float x, y; };
+ static PlatMutex ev_lock = PLAT_MUTEX_INIT;
+ static Ev ev_q[EV_MAX];
+@@ -104,6 +109,19 @@ extern "C" void menu_event_mouse_pos(float x, float y) { push({EV_POS, 0, 0, x,
+ extern "C" void menu_event_mouse_button(int button, int down) { push({EV_BUTTON, button, down, 0, 0}); }
+ extern "C" void menu_event_wheel(float dx, float dy) { push({EV_WHEEL, 0, 0, dx, dy}); }
+ extern "C" void menu_event_focus(int focused) { push({EV_FOCUS, focused, 0, 0, 0}); }
++// UTF-8 to code points, one event each; a malformed byte is dropped.
++extern "C" void menu_event_text(const char *s) {
++    const unsigned char *u = (const unsigned char *)s;
++    while (u && *u) {
++        unsigned c = *u, n = c < 0x80 ? 0 : c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 9;
++        if (n == 9) { u++; continue; }
++        c &= n ? 0x3F >> n : 0x7F;
++        unsigned i = 1;
++        for (; i <= n && (u[i] & 0xC0) == 0x80; i++) c = c << 6 | (u[i] & 0x3F);
++        if (i == n + 1) push({EV_CHAR, (int)c, 0, 0, 0});
++        u += i;
++    }
++}
+ 
+ static void drain_events(ImGuiIO &io) {
+     Ev q[EV_MAX];
+@@ -117,6 +135,7 @@ static void drain_events(ImGuiIO &io) {
+         switch (e.type) {
+         case EV_KEY: io.AddKeyEvent((ImGuiKey)e.a, e.b != 0); break;
+         case EV_POS: io.AddMousePosEvent(e.x, e.y); break;
++        case EV_CHAR: io.AddInputCharacter((unsigned)e.a); break;
+         case EV_BUTTON: io.AddMouseButtonEvent(e.a, e.b != 0); break;
+         case EV_WHEEL: io.AddMouseWheelEvent(e.x, e.y); break;
+         case EV_FOCUS: io.AddFocusEvent(e.a != 0); break;
+@@ -896,19 +915,21 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
+     ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - ImGui::CalcTextSize(version).x);
+     ImGui::TextDisabled("%s", version);
+ 
+-    int step = g_modal || binds_modal()                                                                  ? 0
++    int tabs = TAB_COUNT + plugins_tab_count();   // the port's tabs, then one per plugin (plugins.h)
++    int step = g_modal || binds_modal() || plugin_ui_modal()                                             ? 0
+              : ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || ImGui::IsKeyPressed(ImGuiKey_E, false) ? 1
+              : ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_Q, false) ? -1
+                                                                                                          : 0;
+-    if (step) g_tab_request = (g_tab + step + TAB_COUNT) % TAB_COUNT;
++    if (step) g_tab_request = (g_tab + step + tabs) % tabs;
+     if (g_tab_request >= 0) g_focus_page = g_tab_request;   // the new page's first row takes the cursor
+ 
+     const ImGuiStyle &st = ImGui::GetStyle();
+     float bottom = ImGui::GetFrameHeight() + st.ItemSpacing.y * 2;
+     if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_NoTabListScrollingButtons)) {
+-        for (int k = 0; k < TAB_COUNT; k++) {
++        for (int k = 0; k < tabs; k++) {
+             char label[128];
+-            snprintf(label, sizeof label, "  %s  ###tab%d", menu_text(kTabNames[k]), k);   // the id stays per language
++            snprintf(label, sizeof label, "  %s  ###tab%d", k < TAB_COUNT ? menu_text(kTabNames[k])
++                                                                          : plugins_tab_label(k - TAB_COUNT), k);   // the id stays per language
+             if (!ImGui::BeginTabItem(label, nullptr, g_tab_request == k ? ImGuiTabItemFlags_SetSelected : 0)) continue;
+             g_tab = k;
+             if (g_focus_page == k) {
+@@ -929,6 +950,14 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
+             case TAB_ADVANCED: tab_advanced(scale); break;
+             case TAB_MODS: tab_mods(scale); break;
+             case TAB_CHEATS: tab_cheats(scale); break;
++            default: {   // a plugin's tab
++                char id[24];
++                snprintf(id, sizeof id, "##plugin%d", k - TAB_COUNT);
++                opt_begin(id, scale);
++                plugins_draw_tab(k - TAB_COUNT);
++                opt_end();
++                plugin_ui_after_page(scale);
++            }
+             }
+             ImGui::EndTabItem();
+         }
+@@ -949,7 +978,7 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
+     if (ImGui::Button(cont, ImVec2(bw, 0))) set_open(0);
+     ImGui::SameLine();
+     if (ImGui::Button(quit, ImVec2(bw, 0))) gfx_window_request_close();
+-    bool was_modal = g_modal || binds_modal();
++    bool was_modal = g_modal || binds_modal() || plugin_ui_modal();
+     if (g_tab != TAB_ADVANCED) g_modal = false;
+     if (!was_modal && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))
+         set_open(0);
+@@ -1287,7 +1316,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
+         const char *dir = cfg_get("XC2_MENU_TEST_DIR");
+         snprintf(path, sizeof path, "%s/menu-test-%llu-%d.png", dir ? dir : ".", (unsigned long long)frame, g_test.page);
+         *shot = path;
+-        if (++g_test.page == TAB_COUNT) {
++        if (++g_test.page == TAB_COUNT + plugins_tab_count()) {   // the plugins' tabs too
+             g_test.page = -1;
+             set_open(0);   // the next frame lays out nothing
+         } else {
+diff --git a/runtime/ui/menu.h b/runtime/ui/menu.h
+index a28aa0e..50f048e 100644
+--- a/runtime/ui/menu.h
++++ b/runtime/ui/menu.h
+@@ -33,6 +33,10 @@ void menu_event_mouse_pos(float x, float y);
+ void menu_event_mouse_button(int button, int down);   // 0 left, 1 right, 2 middle
+ void menu_event_wheel(float dx, float dy);
+ void menu_event_focus(int focused);
++void menu_event_text(const char *utf8);   // typed text (SDL_EVENT_TEXT_INPUT, WM_CHAR), for a text field
++// 1 while a text field of the menu has the keyboard: the window adapter starts text input (on Linux and the Steam Deck,
++// SDL_StartTextInput, which brings up an on-screen keyboard where there is one). Any thread.
++int menu_text_wanted(void);
+ 
+ // ---- the overlay, drawn into the swapchain image after the game image (gfx_present.c, present lock held)
+ typedef struct {
+diff --git a/runtime/ui/menu_sdl.cpp b/runtime/ui/menu_sdl.cpp
+index e1deeac..2b4e996 100644
+--- a/runtime/ui/menu_sdl.cpp
++++ b/runtime/ui/menu_sdl.cpp
+@@ -58,6 +58,9 @@ extern "C" void menu_sdl_event(const SDL_Event *e) {
+         if (!menu_is_open()) return;
+         if (ImGuiKey k = key_of(e->key.scancode)) menu_event_key(k, e->type == SDL_EVENT_KEY_DOWN);
+         return;
++    case SDL_EVENT_TEXT_INPUT:
++        if (menu_is_open()) menu_event_text(e->text.text);
++        return;
+     case SDL_EVENT_MOUSE_MOTION:
+         if (menu_is_open()) menu_event_mouse_pos(e->motion.x * d, e->motion.y * d);
+         return;
+diff --git a/runtime/ui/menu_win.cpp b/runtime/ui/menu_win.cpp
+index 4d556a3..8fdb409 100644
+--- a/runtime/ui/menu_win.cpp
++++ b/runtime/ui/menu_win.cpp
+@@ -63,6 +63,15 @@ extern "C" int menu_window_msg(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *res)
+         if (!menu_is_open()) return 0;
+         if (ImGuiKey k = key_of(w)) menu_event_key(k, m == WM_KEYDOWN || m == WM_SYSKEYDOWN);
+         return 0;   // F11 and the system keys keep working
++    case WM_CHAR:   // typed text for a text field; surrogate pairs (outside the BMP) are dropped
++        if (menu_is_open() && w >= 0x20 && w != 0x7F && (w < 0xD800 || w > 0xDFFF)) {
++            char u[4] = {0};
++            if (w < 0x80) u[0] = (char)w;
++            else if (w < 0x800) u[0] = (char)(0xC0 | w >> 6), u[1] = (char)(0x80 | (w & 0x3F));
++            else u[0] = (char)(0xE0 | w >> 12), u[1] = (char)(0x80 | (w >> 6 & 0x3F)), u[2] = (char)(0x80 | (w & 0x3F));
++            menu_event_text(u);
++        }
++        return 0;
+     case WM_MOUSEMOVE:
+         if (menu_is_open()) menu_event_mouse_pos((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l));
+         return 0;
+diff --git a/runtime/ui/plugin_rows.cpp b/runtime/ui/plugin_rows.cpp
+new file mode 100644
+index 0000000..f8cc3f0
+--- /dev/null
++++ b/runtime/ui/plugin_rows.cpp
+@@ -0,0 +1,99 @@
++// The row functions a port plugin draws its menu tab with (recomp_plugin.h, plugins.h), as rows of option_rows.cpp:
++// headings, wrapped text, action rows, on / off rows, and a text row that opens a field to edit it (the server address).
++// The field is a popup over the menu: Enter or OK keeps the text, Esc, B or Cancel drops it. On the present path, inside
++// the plugin's tab (menu.cpp opens the page with opt_begin and calls plugin_ui_after_page after opt_end).
++#include <atomic>
++#include <math.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "imgui.h"
++#include "ui/option_rows.h"
++
++extern "C" {
++#include "plugins.h"
++#include "ui/menu.h"
++#include "ui_text.h"
++}
++
++// ---- the text field popup
++static char g_edit[512];                // the text being edited
++static char g_edit_id[128];             // the row it belongs to
++static char g_edit_label[256];
++static bool g_open_request;             // a row was activated this frame: open the popup after the page
++static bool g_modal;                    // the popup is open: B and Esc close it, not the menu
++static int g_result;                    // 1: confirmed, -1: cancelled; read by the row on the next frame
++static std::atomic<int> g_want_text;    // the field has the keyboard: the window starts text input (on-screen keyboard)
++
++extern "C" int menu_text_wanted(void) { return g_want_text.load(std::memory_order_relaxed); }
++bool plugin_ui_modal(void) { return g_modal; }
++
++extern "C" void plugin_ui_heading(const char *text) { opt_group_text(text ? text : ""); }
++
++extern "C" void plugin_ui_text(const char *text, int warn) { opt_text_str(text ? text : "", warn != 0); }
++
++extern "C" int plugin_ui_button(const char *id, const char *label, const char *value, const char *desc) {
++    return opt_text_row(id, label ? label : "", value ? value : "", nullptr, desc ? desc : "", false) == 2;
++}
++
++extern "C" int plugin_ui_toggle(const char *id, const char *label, int on, const char *desc) {
++    return opt_toggle_text(id, label ? label : "", desc ? desc : "", on != 0);
++}
++
++extern "C" int plugin_ui_text_input(const char *id, const char *label, char *buf, size_t cap, const char *desc) {
++    int done = 0;
++    if (g_result && !strcmp(g_edit_id, id)) {
++        if (g_result > 0 && cap) {
++            snprintf(buf, cap, "%s", g_edit);
++            done = 1;
++        }
++        g_result = 0;
++        g_edit_id[0] = 0;
++    }
++    const char *shown = buf && buf[0] ? buf : "-";
++    if (opt_text_row(id, label ? label : "", shown, nullptr, desc ? desc : "", false) == 2 && !g_modal) {
++        snprintf(g_edit, sizeof g_edit, "%s", buf ? buf : "");
++        snprintf(g_edit_id, sizeof g_edit_id, "%s", id);
++        snprintf(g_edit_label, sizeof g_edit_label, "%s", label ? label : "");
++        g_open_request = true;
++    }
++    return done;
++}
++
++// After the page's opt_end, at the window's level, where BeginPopupModal finds the popup.
++void plugin_ui_after_page(float scale) {
++    if (g_open_request) {
++        ImGui::OpenPopup("##plugin_text");
++        g_open_request = false;
++    }
++    g_modal = false;
++    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
++    if (!ImGui::BeginPopupModal("##plugin_text", nullptr,
++                                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize)) {
++        g_want_text.store(0, std::memory_order_relaxed);
++        return;
++    }
++    g_modal = true;
++    ImGui::TextUnformatted(g_edit_label);
++    ImGui::Spacing();
++    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
++    ImGui::SetNextItemWidth(640 * scale);
++    bool enter = ImGui::InputText("##plugin_text_field", g_edit, sizeof g_edit, ImGuiInputTextFlags_EnterReturnsTrue);
++    g_want_text.store(ImGui::GetIO().WantTextInput ? 1 : 0, std::memory_order_relaxed);
++    ImGui::Spacing();
++    const char *ok = "OK", *cancel = menu_text(UI_MENU_RESET_NO);
++    const ImGuiStyle &st = ImGui::GetStyle();
++    float bw = fmaxf(ImGui::CalcTextSize(ok).x, ImGui::CalcTextSize(cancel).x) + st.FramePadding.x * 4;
++    int close = 0;
++    if (ImGui::Button(ok, ImVec2(bw, 0)) || enter) close = 1;
++    ImGui::SameLine();
++    if (ImGui::Button(cancel, ImVec2(bw, 0))) close = -1;
++    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) close = -1;
++    if (close) {
++        g_result = close;
++        ImGui::CloseCurrentPopup();
++        g_want_text.store(0, std::memory_order_relaxed);
++        opt_focus_key(g_edit_id);   // back on the row it came from
++    }
++    ImGui::EndPopup();
++}
+diff --git a/runtime/ui_text.c b/runtime/ui_text.c
+index 5e94e76..6254dab 100644
+--- a/runtime/ui_text.c
++++ b/runtime/ui_text.c
+@@ -731,6 +731,8 @@ static const char *resolve_menu_lang(void) {
+     return sys && (!strcmp(sys, "ru") || !strncmp(sys, "ru-", 3)) ? "ru" : "en";
+ }
+ 
++const char *menu_text_lang(void) { return resolve_menu_lang(); }
++
+ const char *menu_text(UiTextId id) {
+     static _Atomic(const char *) lang = "en";
+     static _Atomic unsigned seen = ~0u;
+diff --git a/runtime/ui_text.h b/runtime/ui_text.h
+index 8fa209a..4939f2d 100644
+--- a/runtime/ui_text.h
++++ b/runtime/ui_text.h
+@@ -212,3 +212,4 @@ const char *ui_text_lang(const char *switch_code);
+ // Menu text: ui_text_in(menu language, id). The menu language is XC2_MENU_LANG ("en" / "ru"); unset, Russian when the
+ // system UI language is Russian, else English. Follows a live change of the setting.
+ const char *menu_text(UiTextId id);
++const char *menu_text_lang(void);   // the menu's language now: "en" or "ru" (XC2_MENU_LANG, else the system's)

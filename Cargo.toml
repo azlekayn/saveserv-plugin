@@ -1,0 +1,20 @@
+[package]
+name = "saveserv-plugin"
+description = "SaveServ as a recomp plugin (include/recomp_plugin.h): a menu tab that pairs the device and syncs the game's save folder"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "saveserv_plugin"
+crate-type = ["cdylib"]
+
+[dependencies]
+# git submodule: git submodule update --init
+saveserv = { path = "external/SaveServ" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

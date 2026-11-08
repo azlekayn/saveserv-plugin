@@ -1,0 +1,98 @@
+#!/bin/sh
+# End-to-end test of the plugin against a throwaway SaveServ server: two devices, their own settings and save folders,
+# nothing of a real server or a real save touched. Runs inside the build container (build/plugin.sh test), which has
+# python3, curl and a C compiler. Usage: tests/run.sh <saveserv.so> <SaveServ's server/saveserv.py>
+set -u
+SO=$1 PY=$2
+T=$(mktemp -d)
+PORT=8787   # the discovery default; the container has its own network
+URL=http://127.0.0.1:$PORT
+HERE=$(cd "$(dirname "$0")" && pwd)
+cc -O1 -Wall -o "$T/host" "$HERE/test_host.c" -ldl || exit 1
+fails=0
+ok() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got [$2] want [$3]"; fails=$((fails + 1)); fi; }
+run() { echo "---- $*" >>"$T/log"; "$@" >>"$T/log" 2>&1; }
+
+SAVESERV_DATA=$T/srv SAVESERV_PORT=$PORT SAVESERV_THUMBNAILS=0 SAVESERV_URL=http://localhost:$PORT python3 -I "$PY" >"$T/srv.log" 2>&1 &
+SRV=$!
+trap 'kill $SRV 2>/dev/null; [ $fails = 0 ] && rm -rf "$T"' EXIT
+for i in $(seq 50); do curl -s "$URL/api/hello" >/dev/null && break; sleep 0.1; done
+J=$T/cookies
+curl -sS -c "$J" -H 'X-SaveServ: 1' -H 'Content-Type: application/json' -d '{"name":"tester","password":"testtest1"}' "$URL/web/register" >/dev/null
+
+# dev <name> <commands...>: the plugin with this device's settings, data and save folder
+dev() { d=$1; shift; mkdir -p "$T/$d/save"; SAVESERV_CONFIG=$T/$d.cfg "$T/host" "$SO" "$T/$d/data" "$T/$d/save" "$@"; }
+# pair <name>: the device asks for a PIN, the website takes it
+pair() {
+    rm -f "$T/$1.pin"
+    dev "$1" click "##ss_find" until "(##ss_found0)" 10 click "##ss_found0" until "Server found" 10 click "##ss_pair" pin "$T/$1.pin" \
+        until "Paired with" 30 >>"$T/log" 2>&1 &
+    p=$!
+    for i in $(seq 100); do [ -s "$T/$1.pin" ] && break; sleep 0.1; done
+    curl -sS -b "$J" -H 'X-SaveServ: 1' -H 'Content-Type: application/json' -d "{\"pin\":\"$(cat "$T/$1.pin")\"}" "$URL/web/pair" >/dev/null
+    wait $p
+}
+srv_sha() { curl -s -H "Authorization: Bearer $(sed -n 's/^token=//p' "$T/a.cfg")" "$URL/api/saves/test" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("save",{}).get("sha256",""))'; }
+
+# discovery finds the server by its UDP answer and lists the address it announces
+pair a; ok "a: found and paired" "$?" 0
+ok "a: server from discovery" "$(sed -n 's/^server=//p' "$T/a.cfg")" "http://localhost:$PORT"
+
+# a: a save made before the game reads it is uploaded at saves_loading
+printf main-1 >"$T/a/save/main"; printf backup-1 >"$T/a/save/backup"
+run dev a loading until "Save sent" 5
+ok "a: uploaded at start" "$(srv_sha)" "$(python3 - "$T/a/save" <<'EOF'
+import hashlib, sys, os
+# the expected archive, written the way Pokemon Z-A Recomp's tar_pack writes it
+def hdr(name, size):
+    h = bytearray(512)
+    h[:len(name)] = name.encode()
+    h[100:108] = b"0000644\0"; h[108:116] = b"0000000\0"; h[116:124] = b"0000000\0"
+    h[124:136] = b"%011o\0" % size; h[136:148] = b"00000000000\0"
+    h[148:156] = b" " * 8; h[156:157] = b"0"; h[257:265] = b"ustar\x0000"
+    h[148:155] = b"%06o\0" % sum(h)
+    return bytes(h)
+out = b""
+for n in sorted(os.listdir(sys.argv[1])):
+    d = open(os.path.join(sys.argv[1], n), "rb").read()
+    out += hdr(n, len(d)) + d + b"\0" * ((512 - len(d) % 512) % 512)
+out += b"\0" * 1024
+print(hashlib.sha256(out).hexdigest())
+EOF
+)"
+
+# b: pairs to the same account and receives the save while the game doesn't hold it
+pair b
+run dev b released until "Save received" 10
+ok "b: received main" "$(cat "$T/b/save/main" 2>/dev/null)" "main-1"
+ok "b: received backup" "$(cat "$T/b/save/backup" 2>/dev/null)" "backup-1"
+
+# in game, a newer server save is not written over the save the game holds
+run dev b loading sleep 3000 click "##ss_sync" until "newer save" 10 &
+B=$!
+sleep 1.5
+printf main-2 >"$T/a/save/main"
+run dev a loading committed shutdown 8000
+wait $B; ok "b: in game, told of the newer save" "$?" 0
+ok "b: in game, no download" "$(cat "$T/b/save/main")" "main-1"
+run dev b released until "Save received" 10
+ok "b: received at the next release" "$(cat "$T/b/save/main")" "main-2"
+
+# both changed: a conflict; keeping the server's copy puts it in place and keeps b's as a backup
+printf main-3a >"$T/a/save/main"; run dev a loading committed shutdown 8000
+printf main-3b >"$T/b/save/main"
+run dev b released until "changed here and on" 10 click "##ss_keep_server" until "Save received" 10
+ok "b: conflict, server's kept" "$(cat "$T/b/save/main")" "main-3a"
+ok "b: its own copy kept aside" "$(tar -xOf "$T/b/data/backups/test/$(ls -t "$T/b/data/backups/test" | head -1)" main)" "main-3b"
+
+# a host with save_files: only those files are the save
+mkdir -p "$T/c/save"; printf x >"$T/c/save/main"; printf junk >"$T/c/save/notes.txt"
+SAVESERV_CONFIG=$T/a.cfg "$T/host" "$SO" "$T/c/data" "$T/c/save" --files backup,main released sleep 1500 until "Paired with" 5 >>"$T/log" 2>&1
+ok "c: listed files only" "$(cat "$T/c/save/notes.txt")" "junk"
+
+# unpair
+run dev a click "##ss_unpair" click "##ss_unpair" until "Unpaired" 5
+ok "a: unpaired" "$(grep -c '^token=' "$T/a.cfg")" "0"
+
+[ $fails = 0 ] && echo "all passed" || { echo "$fails failed; log: $T/log"; head -60 "$T/log"; echo ...; cat "$T/srv.log" | tail -5; }
+exit $fails

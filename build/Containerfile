@@ -1,0 +1,9 @@
+# Build environment for the SaveServ recomp plugin and the hosts it is tested in.
+# Steam Runtime 3 "sniper" SDK: glibc 2.31 and GCC 10, the sysroot XC2 Recomp's Linux releases are built against,
+# so a plugin built here loads in any of those games and on a Steam Deck. Rust from rustup on top.
+FROM registry.gitlab.steamos.cloud/steamrt/sniper/sdk:latest
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path \
+ && rustup target add x86_64-pc-windows-gnu \
+ && apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 \
+ && rm -rf /var/lib/apt/lists/* && chmod -R a+rwX /opt/cargo /opt/rustup

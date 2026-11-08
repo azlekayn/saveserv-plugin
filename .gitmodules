@@ -1,0 +1,3 @@
+[submodule "external/SaveServ"]
+	path = external/SaveServ
+	url = ssh://git@docker-host:2222/wingrepo/SaveServ.git
