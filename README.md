@@ -1,5 +1,21 @@
 # saveserv-plugin
 
+**SaveServ-Plugin** is the game integration framework for recomp, decomp and
+native PC games. Its Rust implementation exposes a stable C ABI, usable from C
+and C++; game developers using prebuilt libraries do not need Rust installed.
+It connects directly to either SaveServ desktop's optional server or the
+standalone SaveServ-Server. Existing discovery, server selection and device-wide
+pairing are unchanged; the desktop app is optional.
+
+Updated plugins automatically register the game's save folder with SaveServ
+Desktop, reusing the plugin's existing sync history and backups. An OS-backed
+folder lock gives the game exclusive sync ownership until process exit; the
+desktop skips it while open and can sync both ways while closed. No changes to
+ABI 1 hosts are required: their existing save lifecycle hooks provide the safe
+boundaries. Deploy the rebuilt plugin library to update existing integrations.
+
+See [DESKTOP.md](DESKTOP.md) for the coordination and deployment standard.
+
 SaveServ (the `SaveServ` repository on wingrepo) save sync for recompiled game ports, as a plugin: one
 shared library that adds a **SaveServ** tab to a port's in-game menu and
 keeps the game's saves in sync with your own server.

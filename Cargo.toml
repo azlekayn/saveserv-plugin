@@ -10,6 +10,8 @@ name = "saveserv_plugin"
 crate-type = ["cdylib"]
 
 [dependencies]
+fs2 = "0.4"
+serde_json = "1.0"
 # git submodule: git submodule update --init
 saveserv = { path = "external/SaveServ" }
 

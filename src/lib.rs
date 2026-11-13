@@ -33,6 +33,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use saveserv::folder::{self, FolderOutcome, Mode, Profile, FOLDER_SLOT};
 use saveserv::{Client, Config, Error, Remote, State};
 
+mod desktop;
+
 const ABI: u32 = 1;
 /// In game, between two uploads.
 const MIN_UPLOAD: Duration = Duration::from_secs(60);
@@ -272,6 +274,7 @@ struct App {
     phase: AtomicU8,
     cancel_pair: AtomicBool,
     meta_sent: AtomicBool,
+    ownership: Mutex<Vec<(PathBuf, desktop::Lease)>>,
 }
 
 static APP: OnceLock<App> = OnceLock::new();
@@ -281,6 +284,17 @@ fn app() -> Option<&'static App> {
 }
 
 impl App {
+    fn claim_save(&self) -> bool {
+        let mut ownership = self.ownership.lock().unwrap();
+        let Some(dir) = self.host.save_dir() else { return false };
+        let key = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        if ownership.iter().any(|(path, _)| path == &key) { return true; }
+        match desktop::claim_and_register(&self.cfg(), &self.game, &self.title, &dir,
+            &self.files.clone().unwrap_or_default(), &self.data) {
+            Ok(lease) => { ownership.push((key, lease)); true },
+            Err(e) => { self.set(Status::Error(format!("Cannot claim save folder: {e}"))); false }
+        }
+    }
     fn send(&self, j: Job) {
         let _ = self.tx.lock().unwrap().send(j);
     }
@@ -331,7 +345,24 @@ fn snapshot(app: &App, dir: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// One sync of the save folder in `mode` (Both and KeepServer only while the game does not hold its saves).
-fn run_sync(app: &App, c: &Client, mode: Mode) -> saveserv::Result<FolderOutcome> {
+fn run_sync(app: &App, cfg: &Config, c: &Client, mode: Mode) -> saveserv::Result<FolderOutcome> {
+    if !app.claim_save() { return Err(Error::Io("save folder not owned".into())); }
+    let _state = desktop::sync_lock(cfg).map_err(|e| Error::Io(e.to_string()))?;
+    let current = app.cfg();
+    if current.server != cfg.server || current.token != cfg.token || current.account != cfg.account {
+        return Err(Error::Io("Connection changed; sync again".into()));
+    }
+    let context_changed = app.data.join("sync-context.json").exists()
+        && std::fs::read_to_string(app.data.join("sync-context.json")).ok().as_deref()
+            != Some(serde_json::json!([cfg.server, cfg.account]).to_string().as_str());
+    desktop::prepare_state(cfg, &app.data).map_err(|e| Error::Io(e.to_string()))?;
+    if context_changed {
+        app.shared.lock().unwrap().pending_server = false;
+        app.meta_sent.store(false, Ordering::SeqCst);
+        if mode == Mode::KeepServer || mode == Mode::KeepLocal {
+            return Err(Error::Io("Account or server changed; sync again before choosing a copy".into()));
+        }
+    }
     let dir = app.host.save_dir().ok_or_else(|| Error::Io("no save folder yet".into()))?;
     let mut st = State::load(&app.data.join("state.tsv"));
     let backups = app.data.join("backups");
@@ -384,7 +415,7 @@ fn sync_pass(app: &App) {
     let c = cfg.client().unwrap();
     app.set(Status::Busy);
     let pending = mode == Mode::Both && app.shared.lock().unwrap().pending_server;
-    let result = run_sync(app, &c, if pending { Mode::KeepServer } else { mode });
+    let result = run_sync(app, &cfg, &c, if pending { Mode::KeepServer } else { mode });
     if pending && result.is_ok() {
         app.shared.lock().unwrap().pending_server = false;
         let _ = std::fs::remove_file(app.pending_path());
@@ -405,6 +436,12 @@ fn finish(app: &App, cfg: Config, result: saveserv::Result<FolderOutcome>) {
             status_of(o)
         }
         Err(Error::NotPaired) => {
+            // A request using the previous token must not erase a new pairing.
+            let current = app.cfg();
+            if current.server != cfg.server || current.token != cfg.token {
+                app.set(Status::NotPaired);
+                return;
+            }
             let mut cfg = cfg;
             cfg.token = None;
             cfg.account = None;
@@ -529,7 +566,7 @@ fn resolve(app: &App, keep_local: bool) {
     let cfg = app.cfg();
     let Some(c) = cfg.client().filter(|_| cfg.paired()) else { return };
     app.set(Status::Busy);
-    let result = run_sync(app, &c, if keep_local { Mode::KeepLocal } else { Mode::KeepServer });
+    let result = run_sync(app, &cfg, &c, if keep_local { Mode::KeepLocal } else { Mode::KeepServer });
     finish(app, cfg, result);
 }
 
@@ -613,6 +650,7 @@ fn guard(f: impl FnOnce()) {
 extern "C" fn saves_released() {
     guard(|| {
         let Some(app) = app() else { return };
+        if !app.claim_save() { return; }
         app.phase.store(RELEASED, Ordering::SeqCst);
         app.send(Job::Sync);
     })
@@ -621,6 +659,7 @@ extern "C" fn saves_released() {
 extern "C" fn saves_loading() {
     guard(|| {
         let Some(app) = app() else { return };
+        if !app.claim_save() { return; }
         app.phase.store(LOADING, Ordering::SeqCst);
         let recently_offline = app.shared.lock().unwrap().offline_at.is_some_and(|t| t.elapsed() < OFFLINE_GRACE);
         if !recently_offline {
@@ -801,6 +840,7 @@ pub unsafe extern "C" fn recomp_plugin_init(host: *const RpHost) -> *const RpPlu
         phase: AtomicU8::new(UNKNOWN),
         cancel_pair: AtomicBool::new(false),
         meta_sent: AtomicBool::new(false),
+        ownership: Mutex::new(Vec::new()),
     };
     if cfg.paired() {
         // Shown until the first sync says otherwise.
