@@ -1,0 +1,20 @@
+name: Release
+# Pushing a tag like v0.2.0 publishes dist/saveserv.so, dist/saveserv.dll and dist/SHA256SUMS as a release.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: build/build.sh test
+      - run: build/build.sh wine
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --generate-notes dist/saveserv.so dist/saveserv.dll dist/SHA256SUMS

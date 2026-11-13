@@ -82,7 +82,8 @@ ok "b: received at the next release" "$(cat "$T/b/save/main")" "main-2"
 # both changed: a conflict; keeping the server's copy puts it in place and keeps b's as a backup
 printf main-3a >"$T/a/save/main"; run dev a loading committed shutdown 8000
 printf main-3b >"$T/b/save/main"
-run dev b released until "changed here and on" 10 click "##ss_keep_server" until "Save received" 10
+run dev b released until "changed here and on" 10 attention 1 click "##ss_keep_server" until "Save received" 10 attention 0
+ok "b: a conflict asks for the player, until settled" "$?" 0
 ok "b: conflict, server's kept" "$(cat "$T/b/save/main")" "main-3a"
 ok "b: its own copy kept aside" "$(tar -xOf "$T/b/data/backups/test/$(ls -t "$T/b/data/backups/test" | head -1)" main)" "main-3b"
 
@@ -90,6 +91,37 @@ ok "b: its own copy kept aside" "$(tar -xOf "$T/b/data/backups/test/$(ls -t "$T/
 mkdir -p "$T/c/save"; printf x >"$T/c/save/main"; printf junk >"$T/c/save/notes.txt"
 SAVESERV_CONFIG=$T/a.cfg "$T/host" "$SO" "$T/c/data" "$T/c/save" --files backup,main released sleep 1500 until "Paired with" 5 >>"$T/log" 2>&1
 ok "c: listed files only" "$(cat "$T/c/save/notes.txt")" "junk"
+
+# save_format: another format is another save on the server, and the default format's save is left alone
+before=$(srv_sha)
+mkdir -p "$T/f/save"; printf format-2 >"$T/f/save/main"
+TEST_SAVE_FORMAT=2 SAVESERV_CONFIG=$T/a.cfg "$T/host" "$SO" "$T/f/data" "$T/f/save" loading until "Save sent" 10 >>"$T/log" 2>&1
+ok "f: uploaded under its own format" "$(curl -s -H "Authorization: Bearer $(sed -n 's/^token=//p' "$T/a.cfg")" "$URL/api/saves/test--2" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("save",{}).get("rev",0))')" "1"
+ok "f: the default format's save untouched" "$(srv_sha)" "$before"
+SAVESERV_CONFIG=$T/a.cfg TEST_SAVE_FORMAT=../x "$T/host" "$SO" "$T/f/data" "$T/f/save" draw >>"$T/log" 2>&1
+ok "f: an unsafe format is refused" "$?" 2
+
+# a port built with the first header (no save_format) still loads and syncs
+mkdir -p "$T/o/save"
+TEST_OLD_HOST=1 SAVESERV_CONFIG=$T/a.cfg "$T/host" "$SO" "$T/o/data" "$T/o/save" loading until "Save received" 10 >>"$T/log" 2>&1
+ok "o: the first header's hosts still work" "$?" 0
+
+# the loader a port can copy: real plugin, plus a broken library and a library that isn't a plugin
+mkdir -p "$T/l/plugins" "$T/l/data" "$T/l/save"
+cp "$SO" "$T/l/plugins/saveserv.so"; printf junk >"$T/l/plugins/broken.so"; cp /lib/x86_64-linux-gnu/libz.so.1 "$T/l/plugins/notplugin.so"
+cc -std=c99 -D_DEFAULT_SOURCE -O1 -Wall -Wextra -I"$HERE/../include" -I"$HERE/../host" -o "$T/loader" "$HERE/test_loader.c" "$HERE/../host/rp_loader.c" -ldl
+SAVESERV_CONFIG=$T/l.cfg "$T/loader" "$T/l/plugins" "$T/l/data" "$T/l/save" 1 >>"$T/log" 2>&1
+ok "l: the host loader" "$?" 0
+ok "l: no plugins folder is fine" "$(SAVESERV_CONFIG=$T/l.cfg "$T/loader" "$T/l/none" "$T/l/data" "$T/l/save" 0 >/dev/null 2>&1; echo $?)" 0
+
+# the loader takes the player to a tab once per request, and still loads a plugin built with the first header
+cc -std=c99 -D_DEFAULT_SOURCE -O1 -Wall -Wextra -shared -fPIC -I"$HERE/../include" -o "$T/fake.so" "$HERE/fake_plugin.c"
+cc -std=c99 -D_DEFAULT_SOURCE -O1 -Wall -Wextra -I"$HERE/../include" -I"$HERE/../host" -o "$T/attention" "$HERE/test_attention.c" "$HERE/../host/rp_loader.c" -ldl
+mkdir -p "$T/a2/plugins"; cp "$T/fake.so" "$T/a2/plugins/"
+"$T/attention" "$T/a2/plugins" "$T/a2/data" >>"$T/log" 2>&1
+ok "l: attention, once per request" "$?" 0
+FAKE_OLD=1 "$T/attention" "$T/a2/plugins" "$T/a2/data" >>"$T/log" 2>&1
+ok "l: a plugin from the first header loads, and never asks" "$?" 0
 
 # unpair
 run dev a click "##ss_unpair" click "##ss_unpair" until "Unpaired" 5

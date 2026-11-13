@@ -7,11 +7,13 @@
 //   until <text> [<s>]     draw every 100 ms until a row contains <text> (default 30 s; exit 1 on timeout)
 //   pin <file>             until a "PIN" heading shows, then write its digits to <file>
 //   released | loading | committed     the save hooks
+//   attention <0|1>        attention must return nothing (0) or a line (1)
 //   shutdown <ms>
 //   sleep <ms>
 //
 // Usage: test_host <plugin.so> <data dir> <save dir> [--files a,b] <commands...>
 #include <dlfcn.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,6 +101,9 @@ int main(int argc, char **argv) {
     h.button = h_button;
     h.toggle = h_toggle;
     h.text_input = h_text_input;
+    h.save_format = getenv("TEST_SAVE_FORMAT");
+    // A port built with the first version of the header, which ended before save_format.
+    if (getenv("TEST_OLD_HOST")) h.size = offsetof(rp_host, save_format);
     P = init(&h);
     if (!P) { fprintf(stderr, "plugin declined\n"); return 2; }
     printf("loaded %s, tab %s\n", P->name, P->tab_label ? P->tab_label : "-");
@@ -140,6 +145,11 @@ int main(int argc, char **argv) {
             fprintf(f, "%s\n", digits);
             fclose(f);
             printf("pin %s\n", digits);
+        } else if (!strcmp(c, "attention") && a + 1 < argc) {
+            int want = atoi(argv[++a]);
+            const char *line = P->attention();
+            printf("attention: %s\n", line ? line : "(none)");
+            if ((line != NULL) != want) { printf("FAIL: attention, wanted %d\n", want); return 1; }
         } else if (!strcmp(c, "released")) {
             P->saves_released();
         } else if (!strcmp(c, "loading")) {
