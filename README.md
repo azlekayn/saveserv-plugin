@@ -23,7 +23,8 @@ Self-hosted save sync for recompiled game ports. There are two parts:
   game's saves. It doesn't depend on SaveServ, and other plugins can use it.
 - **SaveServ, its first plugin:** one shared library that adds a **SaveServ**
   tab to the port's in-game menu and keeps the game's saves in sync with
-  [SaveServ](external/SaveServ), a small server.
+   [SaveServ-Server](https://github.com/azlekayn/SaveServ-Server), either standalone
+   or hosted by the SaveServ desktop app.
 
 There is no central service. Each player runs their own server, on a home
 machine or a NAS, and their saves stay there.
@@ -83,7 +84,7 @@ you don't need this.
 Containers only (podman), nothing installed on the host:
 
 ```sh
-git submodule update --init
+git submodule update --init --recursive
 build/build.sh            # dist/saveserv.so
 build/build.sh windows    # and dist/saveserv.dll
 build/build.sh test       # and the tests: two devices, a throwaway server

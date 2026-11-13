@@ -11,7 +11,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 ROOT=$PWD
-[ -e external/SaveServ/Cargo.toml ] || git submodule update --init
+[ -e external/SaveServ/server/saveserv.py ] || git submodule update --init --recursive
 podman image exists saveserv-build || podman build -t saveserv-build build
 run() { podman run --rm -v "$ROOT:$ROOT:z" -v saveserv-cargo:/opt/cargo/registry -w "$ROOT" saveserv-build "$@"; }
 mkdir -p dist

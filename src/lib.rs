@@ -310,7 +310,7 @@ fn app() -> Option<&'static App> {
 
 impl App {
     fn claim_save(&self) -> bool {
-        let mut ownership = self.ownership.lock().unwrap();
+        let mut ownership = self.ownership.lk();
         let Some(dir) = self.host.save_dir() else { return false };
         let key = dir.canonicalize().unwrap_or_else(|_| dir.clone());
         if ownership.iter().any(|(path, _)| path == &key) { return true; }
@@ -340,7 +340,7 @@ impl App {
 // ---- sync ---------------------------------------------------------------------------
 
 fn profile(app: &App, dir: PathBuf) -> Profile {
-    Profile { name: app.game.clone(), dir, patterns: app.files.clone().unwrap_or_default() }
+    Profile { name: app.game.clone(), dir, patterns: app.files.clone().unwrap_or_default(), card: None }
 }
 
 /// The revision of the save this device last synced (the plugin's state.tsv, `State`'s format).
@@ -382,7 +382,7 @@ fn run_sync(app: &App, cfg: &Config, c: &Client, mode: Mode) -> saveserv::Result
             != Some(serde_json::json!([cfg.server, cfg.account]).to_string().as_str());
     desktop::prepare_state(cfg, &app.data).map_err(|e| Error::Io(e.to_string()))?;
     if context_changed {
-        app.shared.lock().unwrap().pending_server = false;
+        app.shared.lk().pending_server = false;
         app.meta_sent.store(false, Ordering::SeqCst);
         if mode == Mode::KeepServer || mode == Mode::KeepLocal {
             return Err(Error::Io("Account or server changed; sync again before choosing a copy".into()));
