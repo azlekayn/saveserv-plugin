@@ -103,6 +103,7 @@ current distribution and on the Steam Deck.
 | `src/lib.rs` | The SaveServ plugin, on the `saveserv` crate (`external/SaveServ`, a submodule). |
 | `tests/` | `test_host.c`, a stand-in port that loads a plugin and clicks its rows; `test_loader.c`, the same for `host/`; `run.sh` and `wine.sh`, the end-to-end tests. |
 | `hosts/xc2/` | XC2 Recomp's integration: the patch, and `build.sh` to rebuild an installed XC2 with it. |
+| `hosts/prime/` | PrimeRecomp's integration: the patch, and `build.sh` to rebuild an installed PrimeRecomp with it. |
 | `build/` | The build container and script. |
 
 ## Status
@@ -110,6 +111,7 @@ current distribution and on the Steam Deck.
 | Port | How | |
 |---|---|---|
 | XC2 Recomp 0.1.11 | Plugin | Working on Linux: `hosts/xc2/`. Windows side written, not yet tried in the game. |
+| Metroid Prime Remastered (PrimeRecomp 0.1.4) | Plugin | Working on Linux / Steam Deck: `hosts/prime/`. Save is `save/save_0/save.bin` plus PrimeRecomp's `primerecomp.dat` (achievements/completion), synced as one save. |
 | Rogue Galaxy Recomp (Linux build) | Plugin | Working on Linux: `src/plugins.cpp` in the RogueGalaxy_Linux_Recomp repository; the page is F1 > Settings > Plugins. Game id `rogue-galaxy`, the memory card folder (`disc/mc0`) as the save. Steam Deck not yet tried. |
 | Pokémon Z-A Recomp | Plugin | Working on Linux: `runtime/plugins.c` in its repository, replacing its earlier built-in client with the same server data. |
 | FFTA Recomp (handheld launcher) | `saveserv` crate | Syncs from its launcher, without the plugin. |

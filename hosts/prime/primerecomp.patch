@@ -1,0 +1,2162 @@
+diff --git a/README.md b/README.md
+index 32eb26b..6a14dea 100644
+--- a/README.md
++++ b/README.md
+@@ -84,12 +84,13 @@ reports and feature requests go on [Issues](https://github.com/gminustwo/primere
+ - Achievements (F1 menu, or Settings on the start screen: Achievements tab; off by default, turned on there): 57 of
+   Metroid Prime's milestones - bosses, upgrades, map stations and every room of each world, the Log Book's scans, Hard
+   mode, a frigate escape with time to spare, a run under 3:30 - earned as they happen in play, with a popup, and kept
+-  in `achievements.txt` next to the `save` folder. While they're off, nothing is earned and nothing pops up. They follow RetroAchievements' Metroid Prime set for the GameCube (by TheMysticalOne and
+-  Ghal416), in our own words; what a save already holds when it's loaded doesn't count, cheats don't stop them.
+-  Started by kryptalivian
++  in `primerecomp.dat` with the save, in `save/save_0`. While they're off, nothing is earned and nothing pops up. They
++  follow RetroAchievements' Metroid Prime set for the GameCube (by TheMysticalOne and Ghal416), in our own words; what
++  a save already holds when it's loaded doesn't count, cheats don't stop them. Started by kryptalivian
+ - Completion (F1 menu, or Settings on the start screen: Completion tab): your latest play's item collection as the
+   game counts it, with missiles, Energy Tanks, Power Bombs, upgrades and Chozo Artifacts found of each, the Log Book's
+-  scans, and each area's rooms explored; "Hide the counts" at the top keeps them out of sight
++  scans, and each area's rooms explored; "Hide the counts" at the top keeps them out of sight. Kept with the save in
++  `save/save_0/primerecomp.dat`
+ - Shader pre-load (F1 menu, Video tab; on by default): the game's shaders built on the start screen - everything
+   you've seen, and the shaders of the rest of the game that come with PrimeRecomp as a list (hashes and render
+   settings only: their code is read from your own game files) - so nothing pops in or hitches the first time it's
+diff --git a/runtime/achievements.h b/runtime/achievements.h
+index 089099c..b97ea89 100644
+--- a/runtime/achievements.h
++++ b/runtime/achievements.h
+@@ -1,7 +1,7 @@
+ // Achievements: Metroid Prime's milestones - its bosses, upgrades, maps, rooms, scans, Hard mode and a few challenges
+ // (the milestones of RetroAchievements' Metroid Prime set for the GameCube, by TheMysticalOne and Ghal416; names and
+-// words our own) - earned as they happen in play (runtime/hle/achievements.c) and kept in achievements.txt in the data
+-// folder, apart from the game's saves. The F1 menu's Achievements tab and the popup when one is earned:
++// words our own) - earned as they happen in play (runtime/hle/achievements.c) and kept in save/save_0/primerecomp.dat
++// with the game's save (runtime/savemeta.c). The F1 menu's Achievements tab and the popup when one is earned:
+ // runtime/ui/achievements_ui.mm. Started from kryptalivian's pull request #100.
+ #pragma once
+ #include <stdbool.h>
+@@ -17,7 +17,7 @@ enum { ACH_BADGE_BOSS, ACH_BADGE_BEAM, ACH_BADGE_GEAR, ACH_BADGE_SUIT, ACH_BADGE
+        ACH_BADGE_ARTIFACT, ACH_BADGE_ESCAPE, ACH_BADGE_MAP, ACH_BADGE_SCAN, ACH_BADGE_TIME };
+ 
+ typedef struct {
+-    const char *id;     // kept in achievements.txt: never changed once released
++    const char *id;     // kept in primerecomp.dat: never changed once released
+     const char *title, *desc;
+     int group, badge;
+ } AchInfo;
+@@ -30,7 +30,7 @@ int64_t ach_earned(int i);
+ // how far along a counted one is (items, scans, artifacts, a world's rooms), from the latest play: false when it has no
+ // count or none is known yet (nothing played since the start). percent: have is a percentage (need: the one to reach)
+ bool ach_progress(int i, int *have, int *need, bool *percent);
+-// achievements.txt couldn't be read or written (the tab says so)
++// primerecomp.dat couldn't be read or written (the tab says so)
+ bool ach_file_error(void);
+ // the next one earned since the last call, for the popup (-1: none)
+ int ach_next_popup(void);
+@@ -42,6 +42,8 @@ void achievements_frame(uint64_t game_state, uint64_t player_state, uint64_t sta
+ void achievements_room(const uint8_t id[16], const char *name);
+ // a save file is being read: what it holds isn't earned now (the next frame in play is where counting starts again)
+ void achievements_save_read(void);
++// a save was imported: forget the in-memory achievements/completion and read the new slot's primerecomp.dat
++void achievements_reload(void);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/runtime/completion.h b/runtime/completion.h
+index a00968d..c10fe7e 100644
+--- a/runtime/completion.h
++++ b/runtime/completion.h
+@@ -1,7 +1,8 @@
+ // Completion (issue #101): how much of the game the latest play has found - the items as the game counts them, the
+ // Log Book's scans, each area's rooms explored - read from the game's own data as it's played (runtime/hle/
+-// achievements.c, with the achievements' readers, whether achievements are on or not) and kept in completion.txt in the
+-// data folder, so the start screen shows it too. The menu's Completion tab: runtime/ui/achievements_ui.mm.
++// achievements.c, with the achievements' readers, whether achievements are on or not) and kept in
++// save/save_0/primerecomp.dat with the save (runtime/savemeta.c), so the start screen shows it too. The menu's
++// Completion tab: runtime/ui/achievements_ui.mm.
+ #pragma once
+ #include <stdbool.h>
+ #include <stdint.h>
+@@ -27,7 +28,7 @@ typedef struct {
+     bool mapped[COMPLETION_AREAS];  // its map station used
+ } Completion;
+ 
+-// The latest play's (from completion.txt before any play this run). false: none known.
++// The latest play's (from primerecomp.dat before any play this run). false: none known.
+ bool completion_get(Completion *out);
+ const char *completion_area_name(int area);
+ int completion_upgrade_count(void);           // (18)
+diff --git a/runtime/hle/achievements.c b/runtime/hle/achievements.c
+index 33e6358..56ad7f4 100644
+--- a/runtime/hle/achievements.c
++++ b/runtime/hle/achievements.c
+@@ -34,6 +34,7 @@
+ #include "../completion.h"
+ #include "../hle.h"
+ #include "../paths.h"
++#include "../savemeta.h"
+ #include "../settings.h"
+ 
+ #define GUEST_PTR_OK(p) ((p) >= GUEST_LO && (p) < GUEST_HI && !((p) & 7))
+@@ -212,34 +213,23 @@ static const Ach k_ach[] = {
+ static const char *const k_groups[ACH_GROUPS] = {"Story", "Upgrades", "Challenges", "Hard", "Maps and rooms",
+                                                  "Completion"};
+ 
+-// ------------------------------------------------------------------ earned: achievements.txt
+-// One line per achievement earned: its id and when (Unix time). Read once; each new one appended.
++// ------------------------------------------------------------------ earned: primerecomp.dat with the save
++// The achievement list is kept in save/save_0/primerecomp.dat (runtime/savemeta.c), beside the game's save.bin. Read
++// once; each new one is written with the rest (the file also holds the Completion tab's latest play).
+ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+ static int64_t g_earned[N_ACH];
+ static bool g_loaded, g_file_bad;
+ static int g_popup[16], g_npopup;  // earned, waiting for the popup
+ 
+-static void file_path(char *out, size_t n) {
+-    const char *e = getenv("LARECOMP_ACHIEVEMENTS_FILE");  // (tests)
+-    if (e && *e) snprintf(out, n, "%s", e);
+-    else snprintf(out, n, "%s/achievements.txt", rt_data_root());
+-}
+-
+ static void load_locked(void) {
+     if (g_loaded) return;
+     g_loaded = true;
+-    char path[1100], line[256], id[64];
+-    file_path(path, sizeof path);
+-    FILE *f = fopen(path, "rb");
+-    if (!f) return;  // (none yet)
+-    while (fgets(line, sizeof line, f)) {
+-        long long when;
+-        if (sscanf(line, "%63s %lld", id, &when) != 2 || when <= 0) continue;
++    SaveMeta m;
++    bool exists;
++    if (!savemeta_read(&m, &exists)) { g_file_bad = true; return; }
++    for (int a = 0; a < m.n_ach; a++)
+         for (int i = 0; i < N_ACH; i++)
+-            if (!strcmp(id, k_ach[i].info.id) && !g_earned[i]) g_earned[i] = when;
+-    }
+-    if (ferror(f)) g_file_bad = true;
+-    fclose(f);
++            if (!strcmp(m.ach[a].id, k_ach[i].info.id) && !g_earned[i]) g_earned[i] = m.ach[a].when;
+ }
+ 
+ static void award(int i, const char *why) {
+@@ -248,15 +238,19 @@ static void award(int i, const char *why) {
+     if (g_earned[i]) { pthread_mutex_unlock(&g_lock); return; }
+     int64_t now = (int64_t)time(NULL);
+     g_earned[i] = now;
+-    char path[1100];
+-    file_path(path, sizeof path);
+-    FILE *f = fopen(path, "ab");
+-    bool ok = f && fprintf(f, "%s %lld\n", k_ach[i].info.id, (long long)now) > 0;
+-    if (f && fclose(f)) ok = false;
++    SaveMetaAch list[SAVEMETA_MAX_ACH];
++    int n = 0;
++    for (int k = 0; k < N_ACH && n < SAVEMETA_MAX_ACH; k++)
++        if (g_earned[k]) {
++            snprintf(list[n].id, sizeof list[n].id, "%s", k_ach[k].info.id);
++            list[n++].when = g_earned[k];
++        }
++    bool ok = savemeta_write_achievements(list, n);
+     if (!ok) g_file_bad = true;
+     if (g_npopup < (int)(sizeof g_popup / sizeof *g_popup)) g_popup[g_npopup++] = i;
+     pthread_mutex_unlock(&g_lock);
+-    LOG("[achievements] earned \"%s\" (%s)%s\n", k_ach[i].info.title, why, ok ? "" : " - achievements.txt not written");
++    LOG("[achievements] earned \"%s\" (%s)%s\n", k_ach[i].info.title, why,
++        ok ? "" : " - primerecomp.dat not written");
+ }
+ 
+ // ------------------------------------------------------------------ what's read each frame
+@@ -496,9 +490,9 @@ static double play_time(void) {
+ 
+ // ------------------------------------------------------------------ completion (runtime/completion.h, issue #101)
+ // Twice a second in play, whether achievements are on or not: the items' capacities (CPlayerStateMP1), the game's item
+-// percentage, the Log Book's scans and each world's rooms visited, with the readers above; kept in completion.txt (in the
+-// data folder) when they change, and every 30 s for the play time. On the Frigate Orpheon the items aren't taken: its
+-// upgrades are lent (lost in the crash) - its rooms and scans are.
++// percentage, the Log Book's scans and each world's rooms visited, with the readers above; kept in
++// save/save_0/primerecomp.dat (runtime/savemeta.c) when they change, and every 30 s for the play time. On the Frigate
++// Orpheon the items aren't taken: its upgrades are lent (lost in the crash) - its rooms and scans are.
+ static const uint8_t k_upgrades[] = {I_CHARGE, I_WAVE, I_ICE, I_PLASMA, I_SUPER, I_WAVEBUSTER, I_ICE_SPREADER,
+                                      I_FLAMETHROWER, I_MORPH, I_BOMBS, I_BOOST, I_SPIDER, I_SPACE_JUMP, I_GRAPPLE,
+                                      I_VARIA, I_GRAVITY, I_THERMAL, I_XRAY};
+@@ -515,64 +509,16 @@ static pthread_mutex_t g_comp_lock = PTHREAD_MUTEX_INITIALIZER;
+ static Completion g_comp;
+ static bool g_comp_known, g_comp_loaded;
+ 
+-static void comp_path(char *out, size_t n) {
+-    const char *e = getenv("LARECOMP_COMPLETION_FILE");  // (tests)
+-    if (e && *e) snprintf(out, n, "%s", e);
+-    else snprintf(out, n, "%s/completion.txt", rt_data_root());
+-}
+-
+ static void comp_load_locked(void) {
+     if (g_comp_loaded) return;
+     g_comp_loaded = true;
+-    char path[1100], line[256];
+-    comp_path(path, sizeof path);
+-    FILE *f = fopen(path, "rb");
+-    if (!f) return;
+-    Completion c;
+-    memset(&c, 0, sizeof c);
+-    c.difficulty = -1;
+-    int got = 0;
+-    while (fgets(line, sizeof line, f)) {
+-        long long ll;
+-        unsigned u;
+-        if (sscanf(line, "when %lld", &ll) == 1) c.when = ll, got++;
+-        else if (sscanf(line, "difficulty %d", &c.difficulty) == 1) {}
+-        else if (sscanf(line, "play_time %lf", &c.play_time) == 1) {}
+-        else if (sscanf(line, "items %d%%", &c.items_pct) == 1) {}
+-        else if (sscanf(line, "missiles %d", &c.missiles) == 1) {}
+-        else if (sscanf(line, "energy_tanks %d", &c.energy_tanks) == 1) {}
+-        else if (sscanf(line, "power_bombs %d", &c.power_bombs) == 1) {}
+-        else if (sscanf(line, "upgrades %x", &u) == 1) c.upgrades = u;
+-        else if (sscanf(line, "artifacts %x", &u) == 1) c.artifacts = (uint16_t)u;
+-        else if (sscanf(line, "scans %d/%d", &c.scans_done, &c.scans_total) == 2) {}
+-        else {
+-            int a, v, t, m;
+-            if (sscanf(line, "area %d %d/%d %d", &a, &v, &t, &m) == 4 && a >= 0 && a < COMPLETION_AREAS)
+-                c.rooms_visited[a] = v, c.rooms_total[a] = t, c.mapped[a] = m != 0;
+-        }
+-    }
+-    fclose(f);
+-    if (got) g_comp = c, g_comp_known = true;
++    SaveMeta m;
++    bool exists;
++    if (!savemeta_read(&m, &exists)) return;
++    if (m.has_completion) g_comp = m.completion, g_comp_known = true;
+ }
+ 
+-static void comp_save_locked(void) {
+-    char path[1100], tmp[1110];
+-    comp_path(path, sizeof path);
+-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+-    FILE *f = fopen(tmp, "wb");
+-    if (!f) return;
+-    const Completion *c = &g_comp;
+-    fprintf(f, "# PrimeRecomp: the latest play's completion (the Completion tab)\nwhen %lld\ndifficulty %d\n"
+-            "play_time %.0f\nitems %d%%\nmissiles %d\nenergy_tanks %d\npower_bombs %d\nupgrades %x\nartifacts %x\n"
+-            "scans %d/%d\n", (long long)c->when, c->difficulty, c->play_time, c->items_pct, c->missiles,
+-            c->energy_tanks, c->power_bombs, c->upgrades, c->artifacts, c->scans_done, c->scans_total);
+-    for (int a = 0; a < COMPLETION_AREAS; a++)
+-        fprintf(f, "area %d %d/%d %d\n", a, c->rooms_visited[a], c->rooms_total[a], c->mapped[a]);
+-    bool ok = !ferror(f);
+-    if (fclose(f) || !ok) { remove(tmp); return; }
+-    remove(path);  // (Windows: rename doesn't replace)
+-    rename(tmp, path);
+-}
++static void comp_save_locked(void) { savemeta_write_completion(&g_comp, g_comp_known); }
+ 
+ static void completion_frame(uint64_t gs, uint64_t ps) {
+     static unsigned n;
+@@ -728,11 +674,23 @@ int64_t ach_earned(int i) {
+ bool ach_file_error(void) {
+     pthread_mutex_lock(&g_lock);
+     load_locked();
+-    bool bad = g_file_bad;
++    bool bad = g_file_bad || savemeta_file_error();
+     pthread_mutex_unlock(&g_lock);
+     return bad;
+ }
+ 
++void achievements_reload(void) {
++    savemeta_reload();
++    pthread_mutex_lock(&g_lock);
++    g_loaded = false, g_file_bad = false, g_npopup = 0;
++    memset(g_earned, 0, sizeof g_earned);
++    pthread_mutex_unlock(&g_lock);
++    pthread_mutex_lock(&g_comp_lock);
++    g_comp_loaded = false, g_comp_known = false;
++    memset(&g_comp, 0, sizeof g_comp);
++    pthread_mutex_unlock(&g_comp_lock);
++}
++
+ bool ach_progress(int i, int *have, int *need, bool *percent) {
+     if (i < 0 || i >= N_ACH) return false;
+     const Ach *a = &k_ach[i];
+diff --git a/runtime/main.c b/runtime/main.c
+index bd33943..286158f 100644
+--- a/runtime/main.c
++++ b/runtime/main.c
+@@ -15,6 +15,7 @@
+ #include "settings.h"
+ #include "hle.h"
+ #include "kernel.h"
++#include "plugins.h"
+ 
+ const char *g_romfs_dir;
+ 
+@@ -113,7 +114,7 @@ void backend_clear_window(void);      // a black frame while the game is down
+ static void reboot_idle(void) {  // (main thread, while guest threads stop) keep the window alive
+     SDL_Event e;
+     while (SDL_PollEvent(&e))
+-        if (e.type == SDL_EVENT_QUIT) { LOG("window closed\n"); exit(0); }
++        if (e.type == SDL_EVENT_QUIT) { LOG("window closed\n"); plugins_shutdown(4000); exit(0); }
+ }
+ 
+ static void teardown(void) {
+@@ -270,11 +271,13 @@ int main(int argc, char **argv) {
+         snprintf(romfs, sizeof romfs, "%s/romfs", root);
+         g_romfs_dir = strdup(romfs);
+     }
++    plugins_load();  // (runtime/plugins.c: save sync and other port plugins, before the first start screen or boot)
+     for (bool title = !skip_launcher;;) {
+         if (title) {  // start screen (runtime/ui/launcher.mm): game files setup, seed choice, settings
+             extern void launcher_run(const char *root);
+             launcher_run(root);
+         }
++        plugins_saves_loading();  // (nothing has read the save yet: a plugin may bring another device's)
+         boot(root);
+         int kind = ui_run();  // window and input on the main thread; returns when a reboot is requested
+         teardown();
+diff --git a/runtime/nvn/vulkan/device.c b/runtime/nvn/vulkan/device.c
+index 6f3914d..2012266 100644
+--- a/runtime/nvn/vulkan/device.c
++++ b/runtime/nvn/vulkan/device.c
+@@ -14,6 +14,7 @@
+ 
+ #include "../../paths.h"
+ #include "../../settings.h"
++#include "../../plugins.h"
+ #include "../../ui/menu.h"
+ #include "vk.h"
+ #include "../output_scale.h"
+@@ -1375,6 +1376,7 @@ int ui_run(void) {
+         if (got) do {
+             if (e.type == SDL_EVENT_QUIT) {
+                 LOG("window closed\n");
++                plugins_shutdown(4000);  // (a save not sent yet goes now)
+                 exit(0);
+             }
+             if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
+diff --git a/runtime/plugins.c b/runtime/plugins.c
+new file mode 100644
+index 0000000..55bf831
+--- /dev/null
++++ b/runtime/plugins.c
+@@ -0,0 +1,329 @@
++// Port plugins (plugins.h, recomp_plugin.h; the contract is SPEC.md in the saveserv-plugin repository): shared
++// libraries in plugins/ next to the executable (or next to the AppImage), loaded once before the first start screen or
++// boot. Each gets an rp_host of its own (its data folder: <data root>/plugin-data/<file name without extension>) and,
++// if its recomp_plugin_init returns an rp_plugin, a tab in the in-game menu and the start screen's Settings and the
++// game's save hooks. A library that is not a plugin, was built for another ABI or declines is logged and left out.
++// LARECOMP_PLUGINS=0: none are loaded.
++//
++// The save hooks. saves_released: the start screen opens (a plugin may sync both ways then, and after a return from the
++// game). saves_loading: just before a boot, before anything reads the save (the last moment a plugin may replace it).
++// saves_committed: services/fs.c's Commit finished (the game has written save/save_0/save.bin atomically); from then
++// until the next start plugins only read. shutdown: the clean ways out, with one last upload.
++//
++// The save is save/save_0/save.bin, as Metroid Prime Remastered keeps it on a Switch, plus PrimeRecomp's own
++// primerecomp.dat beside it (achievements and completion, runtime/savemeta.c). SaveServ's slot is "mpr/save"; game_id
++// "mpr" is its name on the server and must never change.
++#include <dirent.h>
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#define LIB_SUFFIX ".dll"
++#else
++#include <dlfcn.h>
++#ifdef __APPLE__
++#define LIB_SUFFIX ".dylib"
++#else
++#define LIB_SUFFIX ".so"
++#endif
++#endif
++
++#include "paths.h"
++#include "plugins.h"
++#include "recomp_plugin.h"
++#include "saveimport.h"
++#include "settings.h"
++
++extern const char *rt_version(void);  // runtime/ui/launcher.mm
++
++enum { MAX_PLUGINS = 8, KEEP_SYNC_BACKUPS = 5, PATH_N = 1200 };
++
++static struct {
++    const rp_plugin *p;
++    rp_host host;
++    char name[64];  // the file name without its extension
++    char data_dir[PATH_N];
++} g[MAX_PLUGINS];
++static int g_n;
++static char g_port[96];
++static char g_save_root[PATH_N - 16], g_save_dir[PATH_N];
++static const char *g_lang;
++
++// (SPEC.md's save_files: the folder holds working copies and backups too)
++static const char *const SAVE_FILES[] = {"save.bin", "primerecomp.dat", NULL};
++
++static void host_log(const char *msg) { fprintf(stderr, "[plugins] %s\n", msg ? msg : ""); }
++static void plugins_shutdown_atexit(void);
++
++static bool path_exists(const char *p) {
++    struct stat st;
++    return stat(p, &st) == 0;
++}
++
++static bool is_dir(const char *p) {
++    struct stat st;
++    return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
++}
++
++// a whole copy or none: written aside, renamed into place
++static bool copy_file(const char *src, const char *dst) {
++    FILE *in = fopen(src, "rb");
++    if (!in) return false;
++    char tmp[PATH_N + 8], block[65536];
++    snprintf(tmp, sizeof tmp, "%s.tmp", dst);
++    FILE *out = fopen(tmp, "wb");
++    bool ok = out != NULL;
++    size_t n;
++    while (ok && (n = fread(block, 1, sizeof block, in)) > 0) ok = fwrite(block, 1, n, out) == n;
++    ok = ok && !ferror(in);
++    fclose(in);
++    if (out && fclose(out) != 0) ok = false;
++    if (ok && rename(tmp, dst) != 0) ok = false;
++    if (!ok) remove(tmp);
++    return ok;
++}
++
++static void make_dirs(const char *path) {
++    char p[PATH_N];
++    snprintf(p, sizeof p, "%s", path);
++    for (char *s = p + 1; *s; s++)
++        if (*s == '/' || *s == '\\') {
++            char c = *s;
++            *s = 0;
++            mkdir(p, 0755);
++            *s = c;
++        }
++    mkdir(p, 0755);
++}
++
++static int name_cmp(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
++
++// backup_saves: save_0 copied to save/save_0.before-sync-<date> before a plugin replaces it. The saveimport page
++// lists them as "Your save before a sync" (runtime/saveimport.c); the newest KEEP_SYNC_BACKUPS are kept.
++static void host_backup_saves(const char *reason) {
++    (void)reason;  // (always "sync" today)
++    char src[PATH_N + 16];
++    bool any = false;
++    for (int i = 0; SAVE_FILES[i]; i++) {
++        snprintf(src, sizeof src, "%s/%s", g_save_dir, SAVE_FILES[i]);
++        any = any || path_exists(src);
++    }
++    if (!any) return;
++    char name[96], dir[PATH_N * 2], dst[PATH_N * 2];
++    time_t now = time(NULL);
++    struct tm *tm = localtime(&now);
++    if (!tm) return;
++    strftime(name, sizeof name, "save_0.before-sync-%Y%m%d-%H%M%S", tm);
++    snprintf(dir, sizeof dir, "%s/%s", g_save_root, name);
++    for (int k = 2; is_dir(dir) && k < 100; k++) snprintf(dir, sizeof dir, "%s/%s-%d", g_save_root, name, k);
++    if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
++        fprintf(stderr, "[plugins] can't make %s: the plugin's own copy is all there is\n", dir);
++        return;
++    }
++    for (int i = 0; SAVE_FILES[i]; i++) {
++        snprintf(src, sizeof src, "%s/%s", g_save_dir, SAVE_FILES[i]);
++        snprintf(dst, sizeof dst, "%s/%s", dir, SAVE_FILES[i]);
++        if (path_exists(src) && !copy_file(src, dst)) fprintf(stderr, "[plugins] couldn't back up %s\n", src);
++    }
++    static char names[64][96];
++    int n = 0;
++    DIR *d = opendir(g_save_root);
++    if (d) {
++        struct dirent *e;
++        while ((e = readdir(d)) != NULL) {
++            size_t l = strlen(e->d_name);
++            if (!strncmp(e->d_name, "save_0.before-sync-", 19) && l > 19 && l < sizeof names[0] && n < 64)
++                strcpy(names[n++], e->d_name);
++        }
++        closedir(d);
++    }
++    qsort(names, (size_t)n, sizeof names[0], name_cmp);
++    for (int i = 0; i + KEEP_SYNC_BACKUPS < n; i++) {
++        for (int k = 0; SAVE_FILES[k]; k++) {
++            snprintf(dst, sizeof dst, "%s/%s/%s", g_save_root, names[i], SAVE_FILES[k]);
++            remove(dst);
++        }
++        snprintf(dst, sizeof dst, "%s/%s", g_save_root, names[i]);
++        rmdir(dst);  // (something else put in there: it stays)
++    }
++}
++
++#ifdef _WIN32
++static void *lib_open(const char *path) { return (void *)LoadLibraryA(path); }
++static void *lib_sym(void *h, const char *s) { return (void *)GetProcAddress((HMODULE)h, s); }
++static const char *lib_error(void) { static char b[32]; snprintf(b, sizeof b, "error %lu", GetLastError()); return b; }
++#else
++static void *lib_open(const char *path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
++static void *lib_sym(void *h, const char *s) { return dlsym(h, s); }
++static const char *lib_error(void) { return dlerror(); }
++#endif
++
++static void load_one(const char *dir, const char *file) {
++    if (g_n == MAX_PLUGINS) { fprintf(stderr, "[plugins] more than %d: %s left out\n", MAX_PLUGINS, file); return; }
++    char name[64];
++    snprintf(name, sizeof name, "%.*s", (int)(strlen(file) - strlen(LIB_SUFFIX)), file);
++    for (int i = 0; i < g_n; i++)
++        if (!strcmp(g[i].name, name)) return;
++    char path[PATH_N + 300];
++    snprintf(path, sizeof path, "%s/%s", dir, file);
++    void *lib = lib_open(path);
++    if (!lib) { fprintf(stderr, "[plugins] %s can't be loaded: %s\n", path, lib_error()); return; }
++    rp_init_fn init = (rp_init_fn)lib_sym(lib, RP_INIT_SYMBOL);
++    if (!init) { fprintf(stderr, "[plugins] %s: no %s, not a plugin\n", file, RP_INIT_SYMBOL); return; }
++    int k = g_n;
++    snprintf(g[k].name, sizeof g[k].name, "%s", name);
++    snprintf(g[k].data_dir, sizeof g[k].data_dir, "%s/plugin-data/%s", rt_data_root(), name);
++    make_dirs(g[k].data_dir);
++    rp_host *h = &g[k].host;
++    memset(h, 0, sizeof *h);
++    h->abi = RP_ABI;
++    h->size = sizeof *h;
++    h->port = g_port;
++    h->game_id = "mpr";  // (the server's name for this game: never change it)
++    h->game_title = "Metroid Prime Remastered";
++    h->data_dir = g[k].data_dir;
++    h->save_dir = g_save_dir;
++    h->save_files = SAVE_FILES;
++    h->lang = g_lang;
++    h->log = host_log;
++    h->backup_saves = host_backup_saves;
++    h->save_lock = plugins_save_lock;
++    h->save_unlock = plugins_save_unlock;
++    h->heading = plugin_ui_heading;
++    h->text = plugin_ui_text;
++    h->button = plugin_ui_button;
++    h->toggle = plugin_ui_toggle;
++    h->text_input = plugin_ui_text_input;
++    const rp_plugin *p = init(h);
++    if (!p || p->abi != RP_ABI || p->size < RP_PLUGIN_MIN_SIZE) {
++        fprintf(stderr, "[plugins] %s declined to load (or was built for another plugin ABI)\n", file);
++        return;
++    }
++    g[k].p = p;
++    g_n++;
++    fprintf(stderr, "[plugins] %s loaded (%s)\n", p->name ? p->name : g[k].name, path);
++}
++
++static bool plugins_below(const char *base, char *out, size_t n) {
++    size_t l = strlen(base);
++    if (l + 9 > n) return false;
++    snprintf(out, n, "%s/plugins", base);
++    return is_dir(out);
++}
++
++// Where plugins live. The bundle keeps saveserv.so next to the AppImage so that an AppImage update cannot remove it;
++// a copy inside the AppImage (usr/bin/plugins) is the fallback.
++static bool plugins_dir(char *out, size_t n) {
++    const char *env = getenv("PRIMERECOMP_PLUGIN_DIR");
++    if (env && *env && strlen(env) < n) {
++        snprintf(out, n, "%s", env);
++        if (is_dir(out)) return true;
++    }
++    if (plugins_below(rt_data_root(), out, n)) return true;
++    const char *ai = getenv("APPIMAGE");
++    if (ai && *ai) {
++        char d[PATH_N];
++        snprintf(d, sizeof d, "%s", ai);
++        char *s = strrchr(d, '/');
++        if (s) {
++            *s = 0;
++            if (plugins_below(d, out, n)) return true;
++        }
++    }
++    const char *ap = getenv("APPDIR");
++    if (ap && *ap && plugins_below(ap, out, n)) return true;
++    return rt_resource("plugins", "build/plugins", out, n);
++}
++
++void plugins_load(void) {
++    static bool loaded;
++    if (loaded) return;
++    loaded = true;
++    const char *off = getenv("LARECOMP_PLUGINS");
++    if (off && !strcmp(off, "0")) return;
++    settings_load();  // (the language)
++    snprintf(g_port, sizeof g_port, "PrimeRecomp %s", rt_version());
++    snprintf(g_save_root, sizeof g_save_root, "%s", saves_dir());  // (honors LARECOMP_SAVE_DIR, as the game does)
++    snprintf(g_save_dir, sizeof g_save_dir, "%s/save_0", g_save_root);
++    make_dirs(g_save_dir);
++    g_lang = settings_language();
++    char dir[PATH_N];
++    if (!plugins_dir(dir, sizeof dir)) return;
++    DIR *d = opendir(dir);
++    if (!d) return;
++    size_t want = strlen(LIB_SUFFIX);
++    struct dirent *e;
++    while ((e = readdir(d)) != NULL) {
++        size_t l = strlen(e->d_name);
++        if (l > want && l - want < 64 && !strcmp(e->d_name + l - want, LIB_SUFFIX)) load_one(dir, e->d_name);
++    }
++    closedir(d);
++    fprintf(stderr, "[plugins] %d loaded from %s\n", g_n, dir);
++    if (g_n) atexit(plugins_shutdown_atexit);
++}
++
++int plugins_tab_count(void) {
++    int n = 0;
++    for (int i = 0; i < g_n; i++) n += g[i].p->tab_label && g[i].p->draw_tab;
++    return n;
++}
++
++static int tab_owner(int i) {
++    for (int k = 0; k < g_n; k++)
++        if (g[k].p->tab_label && g[k].p->draw_tab && !i--) return k;
++    return -1;
++}
++
++const char *plugins_tab_label(int i) {
++    int k = tab_owner(i);
++    return k < 0 ? "" : g[k].p->tab_label;
++}
++
++void plugins_draw_tab(int i) {
++    int k = tab_owner(i);
++    if (k >= 0) g[k].p->draw_tab();
++}
++
++const char *plugins_attention(void) {
++    for (int i = 0; i < g_n; i++) {
++        const rp_plugin *p = g[i].p;
++        if (p->size < RP_PLUGIN_MIN_SIZE + sizeof p->attention || !p->attention) continue;
++        const char *need = p->attention();
++        if (need && *need) return need;
++    }
++    return NULL;
++}
++
++void plugins_saves_released(void) {
++    make_dirs(g_save_dir);
++    for (int i = 0; i < g_n; i++)
++        if (g[i].p->saves_released) g[i].p->saves_released();
++}
++
++void plugins_saves_loading(void) {
++    make_dirs(g_save_dir);
++    for (int i = 0; i < g_n; i++)
++        if (g[i].p->saves_loading) g[i].p->saves_loading();
++}
++
++void plugins_saves_committed(void) {
++    for (int i = 0; i < g_n; i++)
++        if (g[i].p->saves_committed) g[i].p->saves_committed();
++}
++
++void plugins_shutdown(int max_ms) {
++    static int done;
++    if (done) return;
++    done = 1;
++    for (int i = 0; i < g_n; i++)
++        if (g[i].p->shutdown) g[i].p->shutdown(max_ms);
++}
++
++void plugins_shutdown_atexit(void) { plugins_shutdown(4000); }
+diff --git a/runtime/plugins.h b/runtime/plugins.h
+new file mode 100644
+index 0000000..baa390a
+--- /dev/null
++++ b/runtime/plugins.h
+@@ -0,0 +1,47 @@
++// Port plugins (runtime/plugins.c, recomp_plugin.h; the contract is SPEC.md in the saveserv-plugin repository):
++// shared libraries in plugins/ next to the executable (or next to the AppImage), loaded once before the first start
++// screen or boot. Each gets an rp_host of its own and, if its recomp_plugin_init returns an rp_plugin, a tab in the
++// in-game menu and the start screen's Settings and the game's save hooks.
++//
++// SaveServ (saveserv-plugin) is the plugin this exists for: it keeps save/save_0/save.bin and PrimeRecomp's
++// primerecomp.dat (achievements/completion) on the player's own SaveServ server. The save folder is one slot, "mpr/save".
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Once, before the first start screen or boot (settings and the data root are ready). LARECOMP_PLUGINS=0: none.
++void plugins_load(void);
++
++int plugins_tab_count(void);
++const char *plugins_tab_label(int i);
++void plugins_draw_tab(int i);
++
++// What needs the player right now (one short line in the menu's language), NULL for nothing. Any thread, at once.
++const char *plugins_attention(void);
++
++// The save hooks (SPEC.md, "The save rule"): the start screen opened; just before a boot (may block a few seconds);
++// the game finished writing a save. shutdown: the clean ways out, with the last upload for at most max_ms.
++void plugins_saves_released(void);
++void plugins_saves_loading(void);
++void plugins_saves_committed(void);
++void plugins_shutdown(int max_ms);
++
++// runtime/services/fs.c: the game's commit and a plugin's read of the committed save never overlap.
++void plugins_save_lock(void);
++void plugins_save_unlock(void);
++
++// ---- runtime/ui/plugin_rows.mm
++void plugins_panel_draw(int i, float scale);  // plugin i's rows, into the current page (UI thread)
++void plugin_ui_heading(const char *text);
++void plugin_ui_text(const char *text, int warn);
++int plugin_ui_button(const char *id, const char *label, const char *value, const char *desc);
++int plugin_ui_toggle(const char *id, const char *label, int on, const char *desc);
++int plugin_ui_text_input(const char *id, const char *label, char *buf, size_t cap, const char *desc);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/runtime/recomp_plugin.h b/runtime/recomp_plugin.h
+new file mode 100644
+index 0000000..5462817
+--- /dev/null
++++ b/runtime/recomp_plugin.h
+@@ -0,0 +1,124 @@
++/* recomp_plugin.h: menu tabs and save hooks for recompiled game ports. ABI 1.
++ *
++ * A port (the host) loads every shared library in its plugins folder (plugins/ next to the executable: *.so on Linux,
++ * *.dll on Windows, *.dylib on macOS) and calls its recomp_plugin_init with an rp_host. The plugin returns an
++ * rp_plugin, or NULL to stay unloaded. The host then:
++ *   - shows draw_tab's rows where it fits: a tab named tab_label in its in-game menu, a panel on a start screen;
++ *   - calls saves_released while the game does not hold its saves (a start screen opened, the game stopped), and
++ *     saves_loading just before the game reads them; in between the plugin must not change save_dir;
++ *   - calls saves_committed after each save the game completes;
++ *   - calls shutdown when the process exits normally.
++ *
++ * The plugin never touches the host's UI library: it draws through the row functions of rp_host, which the host
++ * renders in its own style, so its controller navigation, fonts and scaling apply. That keeps one plugin binary usable
++ * in ports with different Dear ImGui versions, or with no ImGui at all.
++ *
++ * Versioning: abi changes only for incompatible changes. New fields are added at the end of a struct; each side checks
++ * the other's size before reading a field past the ones listed here.
++ *
++ * Threads: draw_tab runs on the host's UI thread, inside its frame, and must not block. saves_loading runs on the
++ * thread that starts the game and may block (a few seconds at most). The other hooks may come from any host thread
++ * and return at once, except shutdown. The host's functions may be called from any thread, except the row functions
++ * (draw_tab only).
++ *
++ * Strings are UTF-8. Every pointer in rp_host stays valid until shutdown returns.
++ *
++ * Public domain (CC0); copy it into your port.
++ */
++#ifndef RECOMP_PLUGIN_H
++#define RECOMP_PLUGIN_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define RP_ABI 1
++#define RP_INIT_SYMBOL "recomp_plugin_init"
++
++#if defined(_WIN32)
++#define RP_EXPORT __declspec(dllexport)
++#else
++#define RP_EXPORT __attribute__((visibility("default")))
++#endif
++
++typedef struct rp_host {
++    uint32_t abi;               /* RP_ABI the host was built with */
++    uint32_t size;              /* sizeof(rp_host) in the host */
++    const char *port;           /* the port and its version: "XC2 Recomp 0.1.11" */
++    const char *game_id;        /* short stable id of the game, the same in every port of it: "xc2" */
++    const char *game_title;     /* "Xenoblade Chronicles 2" */
++    const char *data_dir;       /* a folder for this plugin's own files, created by the host */
++    /* The game's committed save folder; may be NULL until the first saves_released or saves_loading. The plugin
++     * writes to it (a temporary file renamed over the old one) only between saves_released and saves_loading. */
++    const char *save_dir;
++    /* The files of save_dir that make up the save, relative to it with '/' separators, NULL-terminated; the rest of the
++     * folder is not the plugin's. NULL: every regular file below save_dir whose name does not start with '.'. */
++    const char *const *save_files;
++    const char *lang;           /* the menu's language, a BCP 47 tag ("en", "pt-BR"); NULL: English */
++
++    void (*log)(const char *msg);
++    /* Before the plugin replaces the save with another copy: the host keeps the current one in its own backups (where
++     * its players restore saves from). reason: a word for the backup's name ("sync"). NULL: the plugin keeps a copy
++     * in data_dir itself. */
++    void (*backup_saves)(const char *reason);
++
++    /* While held, the game does not change save_dir, so the plugin can read a consistent save while the game runs.
++     * Hold it briefly: a save the game makes meanwhile waits. NULL (both): the host has no such lock and calls
++     * saves_committed only once the game has finished writing. */
++    void (*save_lock)(void);
++    void (*save_unlock)(void);
++
++    /* ---- menu rows, inside draw_tab only. id: unique on the tab, stable across frames. desc: the row's help text,
++     * shown where the host shows descriptions (NULL for none). */
++    void (*heading)(const char *text);
++    void (*text)(const char *text, int warn);            /* warn: in the host's warning colour */
++    /* A row that runs an action; value is shown on its right ("" or NULL for none). 1 on the frame it is activated. */
++    int (*button)(const char *id, const char *label, const char *value, const char *desc);
++    /* An on / off row; the plugin keeps the state. 1 on the frame it is flipped. */
++    int (*toggle)(const char *id, const char *label, int on, const char *desc);
++    /* A row showing buf; activating it lets the user edit the text (the host's text field, an on-screen keyboard on a
++     * handheld). 1 on the frame the user confirms: buf (NUL-terminated, at most cap bytes) then holds the new text. */
++    int (*text_input)(const char *id, const char *label, char *buf, size_t cap, const char *desc);
++
++    /* ---- added after the first ports shipped: a plugin checks size before reading these. */
++    /* Which layout this build's save has: letters, digits, '.', '-', '_' (32 at most). NULL or "": the game's default.
++     * Change it only when this build's saves can't be used by builds that have the old value, or when another port of
++     * the game lays out its saves differently. Plugins must never exchange saves of different formats. */
++    const char *save_format;
++} rp_host;
++
++typedef struct rp_plugin {
++    uint32_t abi;               /* RP_ABI the plugin was built with */
++    uint32_t size;              /* sizeof(rp_plugin) in the plugin */
++    const char *name;           /* "SaveServ" */
++    const char *tab_label;      /* the menu tab's name; NULL: no tab */
++    void (*draw_tab)(void);
++    void (*saves_released)(void);   /* may return before its work is done */
++    void (*saves_loading)(void);    /* returns once save_dir is final; may block a few seconds */
++    void (*saves_committed)(void);  /* returns at once */
++    void (*shutdown)(int max_ms);   /* finishes pending work for at most max_ms, then stops */
++
++    /* ---- added after the first ports shipped: a host checks size before reading these. */
++    /* NULL, or a NULL return: nothing needs the player. Otherwise one short line in the menu's language saying what does
++     * (a save conflict to settle). When it goes from NULL to a message the host takes the player to this plugin's tab,
++     * once, at the first moment it can, and may show the line. The string stays valid until the next call. Any host
++     * thread; returns at once. */
++    const char *(*attention)(void);
++} rp_plugin;
++
++/* The smallest structs the other side may hand over: everything before the fields added later. Check size against these,
++ * not sizeof, or a plugin or host built with an earlier header is turned away. */
++#define RP_HOST_MIN_SIZE offsetof(rp_host, save_format)
++#define RP_PLUGIN_MIN_SIZE offsetof(rp_plugin, attention)
++
++/* Exported by the plugin as RP_INIT_SYMBOL. NULL: not loaded (wrong abi, unsupported game). */
++typedef const rp_plugin *(*rp_init_fn)(const rp_host *host);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* RECOMP_PLUGIN_H */
+diff --git a/runtime/saveimport.c b/runtime/saveimport.c
+index 22b3fe1..bb2f6d9 100644
+--- a/runtime/saveimport.c
++++ b/runtime/saveimport.c
+@@ -8,7 +8,8 @@
+ //    saves), or else in the save index (bis/system/save/8000000000000000/0/imkvdb.arc: "IMKV", count at 8, then
+ //    "IMEN" key-size value-size key value: the attribute, then the save id). Names: system/Profiles.json.
+ // Metroid Prime Remastered's save is one file, save.bin: a checksum, its size, then 1C 00 00 00 "5ESU" - how a folder
+-// the player picks is checked.
++// the player picks is checked. PrimeRecomp keeps its own primerecomp.dat beside it (runtime/savemeta.c), and an
++// import copies the whole folder, so that save's achievements and completion come with it (strict per-save).
+ #include "saveimport.h"
+ 
+ #include <ctype.h>
+@@ -22,12 +23,15 @@
+ #include <time.h>
+ #include <unistd.h>
+ 
++#include "achievements.h"
+ #include "paths.h"
+ #include "platform.h"  // (Windows: a POSIX mkdir)
++#include "plugins.h"
+ 
+ #define TITLE_ID 0x010012101468C000ull
+ #define TITLE_HEX "010012101468C000"
+ #define BACKUP_PREFIX "save_0.before-import-"
++#define SYNC_BACKUP_PREFIX "save_0.before-sync-"  // (runtime/plugins.c: before SaveServ replaces the save)
+ 
+ static const char *save_root(void) {  // (as services/fs.c: test runs use a scratch folder)
+     const char *d = getenv("LARECOMP_SAVE_DIR");
+@@ -53,7 +57,8 @@ static bool is_dir(const char *p) {
+ static bool skipped(const char *name) {  // (not the game's files)
+     size_t l = strlen(name);
+     return !strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, ".yuzu_save_size") ||
+-           (l > 8 && !strcmp(name + l - 8, ".pending"));  // (PrimeRecomp's: a save in progress, never committed)
++           (l > 8 && !strcmp(name + l - 8, ".pending")) ||  // (PrimeRecomp's: a save in progress, never committed)
++           (l > 4 && !strcmp(name + l - 4, ".tmp"));       // (a metadata write that didn't finish)
+ }
+ 
+ typedef struct { int files; unsigned long long bytes; long long mtime; } Stats;
+@@ -90,6 +95,11 @@ static bool find_ci(const char *dir, const char *name, char *out, size_t cap) {
+     return found;
+ }
+ 
++static bool has_game_save(const char *dir) {  // (save.bin: primerecomp.dat alone is not a save)
++    char p[1300];
++    return find_ci(dir, "save.bin", p, sizeof p);
++}
++
+ static uint8_t *read_all(const char *path, size_t *size, size_t max) {
+     FILE *f = fopen(path, "rb");
+     if (!f) return NULL;
+@@ -326,6 +336,8 @@ int saves_find(FoundSave *out, int max) {
+         char p[1300];
+         snprintf(p, sizeof p, "%s/%s", save_root(), e->d_name);
+         if (!strncmp(e->d_name, BACKUP_PREFIX, strlen(BACKUP_PREFIX)) && is_dir(p)) add(out, &n, max, "Backup", "", p);
++        else if (!strncmp(e->d_name, SYNC_BACKUP_PREFIX, strlen(SYNC_BACKUP_PREFIX)) && is_dir(p))
++            add(out, &n, max, "Sync", "", p);
+     }
+     if (d) closedir(d);
+     qsort(out, (size_t)n, sizeof *out, newest_first);
+@@ -401,15 +413,13 @@ static void remove_tree(const char *p, int depth) {
+     rmdir(p);
+ }
+ 
+-bool saves_import(const FoundSave *s, char *backup, size_t backup_cap, char *msg, size_t msg_cap) {
++static bool saves_import_locked(const FoundSave *s, char *backup, size_t backup_cap, char *msg, size_t msg_cap) {
+     backup[0] = msg[0] = 0;
+     const char *root = save_root();
+     char dst[1100];
+     mkdir(root, 0755);
+     snprintf(dst, sizeof dst, "%s/save_0", root);
+-    Stats st = {0};
+-    tree_stats(dst, &st, 0);
+-    if (st.files) {  // (the current save, moved aside whole: a rename, nothing copied or lost)
++    if (has_game_save(dst)) {  // (the current save, moved aside whole: a rename, nothing copied or lost)
+         time_t now = time(NULL);
+         struct tm *tm = localtime(&now);
+         char stamp[32];
+@@ -437,11 +447,20 @@ bool saves_import(const FoundSave *s, char *backup, size_t backup_cap, char *msg
+             s->user, s->dir, s->files, s->bytes, backup[0] ? "; the earlier save kept in " : "", backup);
+     const char *base = strrchr(s->dir, '/'), *b2 = strrchr(s->dir, '\\');
+     base = b2 > base ? b2 : base;
+-    if (!strcmp(s->from, "Backup") && base && !strncmp(base + 1, BACKUP_PREFIX, strlen(BACKUP_PREFIX))) {
++    if ((!strcmp(s->from, "Backup") && base && !strncmp(base + 1, BACKUP_PREFIX, strlen(BACKUP_PREFIX))) ||
++        (!strcmp(s->from, "Sync") && base && !strncmp(base + 1, SYNC_BACKUP_PREFIX, strlen(SYNC_BACKUP_PREFIX)))) {
+         remove_tree(s->dir, 0);  // (a backup put back: it's the save again, not kept twice)
+         snprintf(msg, msg_cap, "Your earlier save is back.");
+     } else {
+         snprintf(msg, msg_cap, "Save imported from %s.", s->from);
+     }
++    achievements_reload();  // (the new slot's primerecomp.dat: strict per-save)
+     return true;
+ }
++
++bool saves_import(const FoundSave *s, char *backup, size_t backup_cap, char *msg, size_t msg_cap) {
++    plugins_save_lock();  // (a plugin's sync may not replace the save while an import writes it)
++    bool ok = saves_import_locked(s, backup, backup_cap, msg, msg_cap);
++    plugins_save_unlock();
++    return ok;
++}
+diff --git a/runtime/savemeta.c b/runtime/savemeta.c
+new file mode 100644
+index 0000000..1051f4b
+--- /dev/null
++++ b/runtime/savemeta.c
+@@ -0,0 +1,416 @@
++#define _GNU_SOURCE  // (fileno, mkdtemp in the test)
++// PrimeRecomp's own metadata (runtime/savemeta.h): achievements and the latest play's completion in one file beside
++// the game's save, save/save_0/primerecomp.dat.
++//
++// The format is little-endian and versioned:
++//   0  "PRMETA1\n"      8
++//   8  version          4
++//   12 total size       4
++//   16 payload CRC32    4
++//   20 payload
++// The payload holds the achievement list (id + time) and, when there is one, the Completion record. A change to one
++// section keeps the other: both writes go through one read-modify-write under one lock.
++//
++// The file belongs to the save: it is only written while save/save_0/save.bin exists, so SaveServ never sees a
++// metadata-only save. Changes made before the game's first save are held in memory and flushed by
++// runtime/services/fs.c's Commit (savemeta_flush). A save imported in the start screen replaces the file with it
++// (strict per-save: what a save never had starts empty).
++#include <errno.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <time.h>
++#ifndef _WIN32
++#include <unistd.h>
++#endif
++
++#include "completion.h"
++#include "paths.h"
++#include "saveimport.h"
++#include "savemeta.h"
++
++#ifdef SAVEMETA_TEST
++#define META_REPLACE(from, to) (remove(to), rename((from), (to)) == 0)
++#else
++#include "platform.h"
++#define META_REPLACE(from, to) plat_replace_file((from), (to))
++#endif
++
++#define META_MAGIC "PRMETA1\n"
++#define META_MAGIC_LEN 8
++#define META_VERSION 1
++#define META_MAX_FILE (1u << 20)
++
++static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
++static SaveMeta g_meta;
++static bool g_loaded, g_exists, g_dirty, g_migrated, g_file_bad;
++
++// ------------------------------------------------------------------ paths
++const char *savemeta_path(void) {
++    static char p[1200];
++    const char *e = getenv("LARECOMP_META_FILE");  // (tests)
++    if (e && *e) snprintf(p, sizeof p, "%s", e);
++    else snprintf(p, sizeof p, "%s/save_0/primerecomp.dat", saves_dir());
++    return p;
++}
++
++static void slot_dir(char *out, size_t n) { snprintf(out, n, "%s/save_0", saves_dir()); }
++
++bool savemeta_has_save(void) {
++    char p[1200];
++    struct stat st;
++    snprintf(p, sizeof p, "%s/save_0/save.bin", saves_dir());
++    return stat(p, &st) == 0;
++}
++
++static void old_path(char *out, size_t n, const char *env, const char *name) {
++    const char *e = env ? getenv(env) : NULL;
++    if (e && *e) snprintf(out, n, "%s", e);
++    else snprintf(out, n, "%s/%s", rt_data_root(), name);
++}
++
++// ------------------------------------------------------------------ bytes
++static void put8(uint8_t *b, size_t *n, uint8_t v) { b[(*n)++] = v; }
++static void put32(uint8_t *b, size_t *n, uint32_t v) {
++    b[(*n)++] = (uint8_t)v, b[(*n)++] = (uint8_t)(v >> 8), b[(*n)++] = (uint8_t)(v >> 16),
++    b[(*n)++] = (uint8_t)(v >> 24);
++}
++static void put64(uint8_t *b, size_t *n, uint64_t v) {
++    for (int i = 0; i < 8; i++) b[(*n)++] = (uint8_t)(v >> (8 * i));
++}
++static void putf64(uint8_t *b, size_t *n, double d) {
++    uint64_t u;
++    memcpy(&u, &d, sizeof u);
++    put64(b, n, u);
++}
++static uint8_t get8(const uint8_t *b, size_t *n, size_t max, bool *ok) {
++    if (*n >= max) { *ok = false; return 0; }
++    return b[(*n)++];
++}
++static uint32_t get32(const uint8_t *b, size_t *n, size_t max, bool *ok) {
++    if (*n + 4 > max) { *ok = false; return 0; }
++    uint32_t v = (uint32_t)b[*n] | (uint32_t)b[*n + 1] << 8 | (uint32_t)b[*n + 2] << 16 | (uint32_t)b[*n + 3] << 24;
++    *n += 4;
++    return v;
++}
++static uint64_t get64(const uint8_t *b, size_t *n, size_t max, bool *ok) {
++    if (*n + 8 > max) { *ok = false; return 0; }
++    uint64_t v = 0;
++    for (int i = 0; i < 8; i++) v |= (uint64_t)b[*n + (size_t)i] << (8 * i);
++    *n += 8;
++    return v;
++}
++static double getf64(const uint8_t *b, size_t *n, size_t max, bool *ok) {
++    uint64_t u = get64(b, n, max, ok);
++    double d;
++    memcpy(&d, &u, sizeof d);
++    return d;
++}
++static uint32_t crc32(const uint8_t *p, size_t n) {
++    uint32_t c = 0xffffffffu;
++    for (size_t i = 0; i < n; i++) {
++        c ^= p[i];
++        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
++    }
++    return ~c;
++}
++
++// ------------------------------------------------------------------ old files (one-time migration)
++static bool old_achievements(SaveMeta *m) {
++    char path[1200], line[256], id[SAVEMETA_ID_MAX];
++    old_path(path, sizeof path, "LARECOMP_ACHIEVEMENTS_FILE", "achievements.txt");
++    FILE *f = fopen(path, "rb");
++    if (!f) return false;
++    bool any = false;
++    while (fgets(line, sizeof line, f)) {
++        long long when;
++        if (sscanf(line, "%63s %lld", id, &when) != 2 || when <= 0) continue;
++        bool dup = false;
++        for (int i = 0; i < m->n_ach; i++) dup |= !strcmp(m->ach[i].id, id);
++        if (dup || m->n_ach == SAVEMETA_MAX_ACH) continue;
++        snprintf(m->ach[m->n_ach].id, sizeof m->ach[m->n_ach].id, "%s", id);
++        m->ach[m->n_ach++].when = (int64_t)when;
++        any = true;
++    }
++    fclose(f);
++    return any;
++}
++
++static bool old_completion(SaveMeta *m) {
++    char path[1200], line[256];
++    old_path(path, sizeof path, "LARECOMP_COMPLETION_FILE", "completion.txt");
++    FILE *f = fopen(path, "rb");
++    if (!f) return false;
++    Completion c;
++    memset(&c, 0, sizeof c);
++    c.difficulty = -1;
++    int got = 0;
++    while (fgets(line, sizeof line, f)) {
++        long long ll;
++        unsigned u;
++        if (sscanf(line, "when %lld", &ll) == 1) c.when = ll, got++;
++        else if (sscanf(line, "difficulty %d", &c.difficulty) == 1) {}
++        else if (sscanf(line, "play_time %lf", &c.play_time) == 1) {}
++        else if (sscanf(line, "items %d%%", &c.items_pct) == 1) {}
++        else if (sscanf(line, "missiles %d", &c.missiles) == 1) {}
++        else if (sscanf(line, "energy_tanks %d", &c.energy_tanks) == 1) {}
++        else if (sscanf(line, "power_bombs %d", &c.power_bombs) == 1) {}
++        else if (sscanf(line, "upgrades %x", &u) == 1) c.upgrades = u;
++        else if (sscanf(line, "artifacts %x", &u) == 1) c.artifacts = (uint16_t)u;
++        else if (sscanf(line, "scans %d/%d", &c.scans_done, &c.scans_total) == 2) {}
++        else {
++            int a, v, t, mapped;
++            if (sscanf(line, "area %d %d/%d %d", &a, &v, &t, &mapped) == 4 && a >= 0 && a < COMPLETION_AREAS)
++                c.rooms_visited[a] = v, c.rooms_total[a] = t, c.mapped[a] = mapped != 0;
++        }
++    }
++    fclose(f);
++    if (!got) return false;
++    m->completion = c, m->has_completion = true;
++    return true;
++}
++
++// ------------------------------------------------------------------ read / write
++static bool read_file(const char *path, uint8_t **out, size_t *size) {
++    FILE *f = fopen(path, "rb");
++    if (!f) return false;
++    if (fseek(f, 0, SEEK_END)) { fclose(f); return false; }
++    long end = ftell(f);
++    if (end < 0 || (unsigned long)end > META_MAX_FILE) { fclose(f); return false; }
++    if (fseek(f, 0, SEEK_SET)) { fclose(f); return false; }
++    uint8_t *b = malloc((size_t)end ? (size_t)end : 1);
++    bool ok = b && fread(b, 1, (size_t)end, f) == (size_t)end;
++    if (!ok) free(b);
++    fclose(f);
++    *out = b, *size = (size_t)end;
++    return ok;
++}
++
++static bool parse(const uint8_t *b, size_t size, SaveMeta *m) {
++    if (size < 20 || memcmp(b, META_MAGIC, META_MAGIC_LEN)) return false;
++    size_t n = META_MAGIC_LEN;
++    bool ok = true;
++    uint32_t version = get32(b, &n, size, &ok);
++    uint32_t total = get32(b, &n, size, &ok);
++    uint32_t crc = get32(b, &n, size, &ok);
++    if (!ok || version != META_VERSION || total != size || crc32(b + 20, size - 20) != crc) return false;
++    memset(m, 0, sizeof *m);
++    uint32_t na = get32(b, &n, size, &ok);
++    if (!ok || na > SAVEMETA_MAX_ACH) return false;
++    for (uint32_t i = 0; i < na; i++) {
++        uint8_t idlen = get8(b, &n, size, &ok);
++        if (!ok || idlen == 0 || idlen >= SAVEMETA_ID_MAX || n + idlen > size) return false;
++        memcpy(m->ach[i].id, b + n, idlen);
++        m->ach[i].id[idlen] = 0;
++        n += idlen;
++        m->ach[i].when = (int64_t)get64(b, &n, size, &ok);
++        if (!ok) return false;
++    }
++    m->n_ach = (int)na;
++    uint8_t has = get8(b, &n, size, &ok);
++    if (!ok) return false;
++    if (has) {
++        Completion *c = &m->completion;
++        memset(c, 0, sizeof *c);
++        c->when = (int64_t)get64(b, &n, size, &ok);
++        c->difficulty = (int)get32(b, &n, size, &ok);
++        c->play_time = getf64(b, &n, size, &ok);
++        c->items_pct = (int)get32(b, &n, size, &ok);
++        c->missiles = (int)get32(b, &n, size, &ok);
++        c->energy_tanks = (int)get32(b, &n, size, &ok);
++        c->power_bombs = (int)get32(b, &n, size, &ok);
++        c->upgrades = get32(b, &n, size, &ok);
++        c->artifacts = (uint16_t)get32(b, &n, size, &ok);
++        c->scans_done = (int)get32(b, &n, size, &ok);
++        c->scans_total = (int)get32(b, &n, size, &ok);
++        for (int a = 0; a < COMPLETION_AREAS; a++) {
++            c->rooms_visited[a] = (int)get32(b, &n, size, &ok);
++            c->rooms_total[a] = (int)get32(b, &n, size, &ok);
++            c->mapped[a] = get8(b, &n, size, &ok) != 0;
++        }
++        if (!ok) return false;
++        m->has_completion = true;
++    }
++    return true;
++}
++
++static size_t serialise(const SaveMeta *m, uint8_t *b, size_t cap) {
++    enum { META_MAX_PAYLOAD = 16384 };
++    uint8_t payload[META_MAX_PAYLOAD];
++    size_t n = 0;
++    put32(payload, &n, (uint32_t)m->n_ach);
++    for (int i = 0; i < m->n_ach; i++) {
++        size_t l = strlen(m->ach[i].id);
++        if (l == 0 || l >= SAVEMETA_ID_MAX || n + 1 + l + 8 > sizeof payload) return 0;
++        put8(payload, &n, (uint8_t)l);
++        memcpy(payload + n, m->ach[i].id, l);
++        n += l;
++        put64(payload, &n, (uint64_t)m->ach[i].when);
++    }
++    put8(payload, &n, m->has_completion ? 1 : 0);
++    if (m->has_completion) {
++        const Completion *c = &m->completion;
++        if (n + 8 + 4 + 8 + 4 * 4 + 4 + 4 + 4 + 4 + COMPLETION_AREAS * (4 + 4 + 1) > sizeof payload) return 0;
++        put64(payload, &n, (uint64_t)c->when);
++        put32(payload, &n, (uint32_t)c->difficulty);
++        putf64(payload, &n, c->play_time);
++        put32(payload, &n, (uint32_t)c->items_pct);
++        put32(payload, &n, (uint32_t)c->missiles);
++        put32(payload, &n, (uint32_t)c->energy_tanks);
++        put32(payload, &n, (uint32_t)c->power_bombs);
++        put32(payload, &n, c->upgrades);
++        put32(payload, &n, c->artifacts);
++        put32(payload, &n, (uint32_t)c->scans_done);
++        put32(payload, &n, (uint32_t)c->scans_total);
++        for (int a = 0; a < COMPLETION_AREAS; a++) {
++            put32(payload, &n, (uint32_t)c->rooms_visited[a]);
++            put32(payload, &n, (uint32_t)c->rooms_total[a]);
++            put8(payload, &n, c->mapped[a] ? 1 : 0);
++        }
++    }
++    if (n + 20 > cap) return 0;
++    memcpy(b, META_MAGIC, META_MAGIC_LEN);
++    size_t h = META_MAGIC_LEN;
++    put32(b, &h, META_VERSION);
++    put32(b, &h, (uint32_t)(n + 20));
++    put32(b, &h, crc32(payload, n));
++    memcpy(b + 20, payload, n);
++    return n + 20;
++}
++
++static bool write_locked(void) {
++    if (!g_dirty) return true;
++    if (!savemeta_has_save()) return true;  // (held for the first save: no metadata-only save for SaveServ)
++    const char *path = savemeta_path();
++    char dir[1200], tmp[1210];
++    slot_dir(dir, sizeof dir);
++    mkdir(dir, 0755);  // (save.bin is already in it; harmless where it exists)
++    snprintf(tmp, sizeof tmp, "%s.tmp", path);
++    uint8_t *buf = malloc(META_MAX_FILE);
++    if (!buf) { g_file_bad = true; return false; }
++    size_t size = serialise(&g_meta, buf, META_MAX_FILE);
++    bool ok = size != 0;
++    FILE *f = ok ? fopen(tmp, "wb") : NULL;
++    ok = ok && f && fwrite(buf, 1, size, f) == size;
++    if (f) {
++        if (fflush(f)) ok = false;
++#ifndef _WIN32
++        if (ok && fsync(fileno(f))) ok = false;
++#endif
++        if (fclose(f)) ok = false;
++    }
++    free(buf);
++    if (!ok || !META_REPLACE(tmp, path)) {
++        if (f) unlink(tmp);
++        g_file_bad = true;
++        return false;
++    }
++    g_dirty = false;
++    g_exists = true;
++    g_file_bad = false;  // (a corrupt file just got replaced by this good one)
++    if (g_migrated) {  // the old root files are no longer the source
++        char old[1200], moved[1210];
++        old_path(old, sizeof old, "LARECOMP_ACHIEVEMENTS_FILE", "achievements.txt");
++        snprintf(moved, sizeof moved, "%s.migrated", old);
++        if (!getenv("LARECOMP_ACHIEVEMENTS_FILE")) remove(moved), rename(old, moved);
++        old_path(old, sizeof old, "LARECOMP_COMPLETION_FILE", "completion.txt");
++        snprintf(moved, sizeof moved, "%s.migrated", old);
++        if (!getenv("LARECOMP_COMPLETION_FILE")) remove(moved), rename(old, moved);
++        g_migrated = false;
++    }
++    return true;
++}
++
++static void load_locked(void) {
++    if (g_loaded) return;
++    g_loaded = true;
++    memset(&g_meta, 0, sizeof g_meta);
++    g_exists = false;
++    const char *path = savemeta_path();
++    struct stat st;
++    bool there = stat(path, &st) == 0;
++    if (there && !savemeta_has_save()) {  // (strict per-save: metadata without save.bin is not a save)
++        remove(path);
++        there = false;
++    }
++    uint8_t *buf = NULL;
++    size_t size = 0;
++    if (read_file(path, &buf, &size)) {
++        g_exists = true;
++        bool ok = parse(buf, size, &g_meta);
++        free(buf);
++        if (!ok) { g_file_bad = true; memset(&g_meta, 0, sizeof g_meta); }
++        return;
++    }
++    if (there) { g_file_bad = true; return; }  // (there but not readable)
++    // (no file yet: the first run after this version brings the old root .txt files in)
++    bool a = old_achievements(&g_meta);
++    bool c = old_completion(&g_meta);
++    if (a || c) {
++        g_migrated = true;
++        g_dirty = true;
++        write_locked();  // (only if a save exists; otherwise kept until its Commit)
++    }
++}
++
++bool savemeta_read(SaveMeta *out, bool *exists) {
++    pthread_mutex_lock(&g_lock);
++    load_locked();
++    *out = g_meta;
++    if (exists) *exists = g_exists;
++    bool ok = !g_file_bad;
++    pthread_mutex_unlock(&g_lock);
++    return ok;
++}
++
++bool savemeta_file_error(void) {
++    pthread_mutex_lock(&g_lock);
++    load_locked();
++    bool bad = g_file_bad;
++    pthread_mutex_unlock(&g_lock);
++    return bad;
++}
++
++bool savemeta_write_achievements(const SaveMetaAch *ach, int n) {
++    pthread_mutex_lock(&g_lock);
++    load_locked();
++    if (n < 0) n = 0;
++    if (n > SAVEMETA_MAX_ACH) n = SAVEMETA_MAX_ACH;
++    memset(g_meta.ach, 0, sizeof g_meta.ach);
++    memcpy(g_meta.ach, ach, sizeof *ach * (size_t)n);
++    g_meta.n_ach = n;
++    g_dirty = true;
++    bool ok = write_locked();
++    pthread_mutex_unlock(&g_lock);
++    return ok;
++}
++
++bool savemeta_write_completion(const Completion *c, bool present) {
++    pthread_mutex_lock(&g_lock);
++    load_locked();
++    if (present && c) {
++        g_meta.completion = *c, g_meta.has_completion = true;
++    } else {
++        memset(&g_meta.completion, 0, sizeof g_meta.completion), g_meta.has_completion = false;
++    }
++    g_dirty = true;
++    bool ok = write_locked();
++    pthread_mutex_unlock(&g_lock);
++    return ok;
++}
++
++void savemeta_flush(void) {
++    pthread_mutex_lock(&g_lock);
++    load_locked();
++    write_locked();
++    pthread_mutex_unlock(&g_lock);
++}
++
++void savemeta_reload(void) {
++    pthread_mutex_lock(&g_lock);
++    g_loaded = g_exists = g_dirty = g_migrated = g_file_bad = false;
++    memset(&g_meta, 0, sizeof g_meta);
++    pthread_mutex_unlock(&g_lock);
++}
+diff --git a/runtime/savemeta.h b/runtime/savemeta.h
+new file mode 100644
+index 0000000..8f20909
+--- /dev/null
++++ b/runtime/savemeta.h
+@@ -0,0 +1,55 @@
++// PrimeRecomp's own metadata kept with the game's save (runtime/savemeta.c).
++//
++// Achievements and the latest play's completion are stored in save/save_0/primerecomp.dat, beside the game's
++// save.bin, so a save carries them and SaveServ syncs them with it. The file is written atomically, only while the
++// game has a save to carry it (a metadata-only folder is never a save), and is hidden from the game's own directory
++// listing (runtime/services/fs.c).
++#pragma once
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "completion.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum { SAVEMETA_MAX_ACH = 64, SAVEMETA_ID_MAX = 64 };
++
++typedef struct {
++    char id[SAVEMETA_ID_MAX];  // the achievement's stable id (runtime/achievements.h)
++    int64_t when;              // Unix time it was earned
++} SaveMetaAch;
++
++typedef struct {
++    int n_ach;
++    SaveMetaAch ach[SAVEMETA_MAX_ACH];
++    bool has_completion;
++    Completion completion;
++} SaveMeta;
++
++// The whole metadata file. exists: false when there is none yet (out is from the old root .txt files, if any).
++// false: the file is there but couldn't be read or is corrupt (savemeta_file_error() says so).
++bool savemeta_read(SaveMeta *out, bool *exists);
++bool savemeta_file_error(void);
++
++// Replace one section, preserving the other. true: written, or kept until the game has a save to write it beside.
++bool savemeta_write_achievements(const SaveMetaAch *ach, int n);
++bool savemeta_write_completion(const Completion *c, bool present);
++
++// Write changes held back for a save that didn't exist yet (runtime/services/fs.c, after the game's Commit).
++void savemeta_flush(void);
++
++// Forget the in-memory copy: the next read starts from the file again (a save was imported).
++void savemeta_reload(void);
++
++// The game's save.bin exists: the metadata has a save to belong to.
++bool savemeta_has_save(void);
++
++// For logs and tests.
++const char *savemeta_path(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/runtime/services/fs.c b/runtime/services/fs.c
+index b0e32d5..ed6a052 100644
+--- a/runtime/services/fs.c
++++ b/runtime/services/fs.c
+@@ -14,6 +14,8 @@
+ #include "../ipc.h"
+ #include "../romfs_build.h"
+ #include "../mods.h"
++#include "../plugins.h"
++#include "../savemeta.h"
+ 
+ #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
+ #define FS_PATH_EXISTS MAKE_RESULT(2, 2)
+@@ -573,6 +575,7 @@ typedef struct { DIR *d; char path[1024]; int mode; bool journaled; } HostDir;
+ // The game mounts its save folder again for each save. A mount drops the working copies a crash left behind - never
+ // while another mount of the same folder is open: those could be its copies, mid-save.
+ static pthread_mutex_t g_mount_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_mutex_t g_commit_lock = PTHREAD_MUTEX_INITIALIZER;  // (a plugin's read vs. the game's Commit)
+ #define LIVE_MOUNTS_MAX 16
+ static HostFs *g_live_mounts[LIVE_MOUNTS_MAX];
+ RT_ON_RESET(mounts_reset) {
+@@ -586,6 +589,11 @@ static bool is_pending_name(const char *name) {
+     return l > 8 && !strcmp(name + l - 8, ".pending");
+ }
+ 
++// PrimeRecomp's own file beside save.bin (runtime/savemeta.c): not one of the game's.
++static bool is_save_meta_name(const char *name) {
++    return !strcmp(name, "primerecomp.dat") || !strcmp(name, "primerecomp.dat.tmp");
++}
++
+ // in -> out from the start (errno set on failure)
+ static bool copy_fd(int in, int out) {
+     char buf[65536];
+@@ -643,7 +651,13 @@ static bool sync_file(const char *path) {
+ 
+ // The game's Commit: each working copy synced and renamed over its file (then the folder synced, where that's how a
+ // rename reaches the disk). One that can't be is dropped, the committed file kept as it was.
++// A plugin's read of the committed save may not overlap the game's Commit (plugins.c: rp_host.save_lock).
++void plugins_save_lock(void) { pthread_mutex_lock(&g_commit_lock); }
++void plugins_save_unlock(void) { pthread_mutex_unlock(&g_commit_lock); }
++
+ static void commit(HostFs *fs) {
++    plugins_save_lock();
++    bool committed = false;
+     for (int i = 0; i < fs->npending; i++) {
+         const char *path = fs->pending[i];
+         char work[1200];
+@@ -667,8 +681,12 @@ static void commit(HostFs *fs) {
+         }
+ #endif
+         LOG("[save] committed %s (%lld bytes)\n", path, (long long)sb.st_size);
++        committed = true;
+     }
+     fs->npending = 0;
++    if (committed) savemeta_flush();  // (achievements/completion earned before the first save go beside it now)
++    plugins_save_unlock();
++    if (committed && strstr(fs->root, "save_0")) plugins_saves_committed();  // (SaveServ uploads after a real save)
+ }
+ 
+ // The game closed the file / directory / mount: the host one too (they used to stay open for the whole run)
+@@ -757,7 +775,8 @@ static void directory(Service *s, IpcReq *req, IpcResp *resp) {
+         struct dirent *e;
+         while (n < max && (e = readdir(d->d))) {
+             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+-            if (d->journaled && is_pending_name(e->d_name)) continue;  // (a working copy: not one of the game's files)
++            if (d->journaled && (is_pending_name(e->d_name) || is_save_meta_name(e->d_name))) continue;
++            // (a working copy or PrimeRecomp's metadata: not one of the game's files)
+ #ifdef _WIN32  // no d_type
+             char full[2048];
+             struct stat es;
+@@ -793,7 +812,9 @@ static void directory(Service *s, IpcReq *req, IpcResp *resp) {
+         int64_t n = 0;
+         struct dirent *e;
+         while ((e = readdir(d->d)))
+-            if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..") && !(d->journaled && is_pending_name(e->d_name))) n++;
++            if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..") &&
++                !(d->journaled && (is_pending_name(e->d_name) || is_save_meta_name(e->d_name))))
++                n++;
+         seekdir(d->d, pos);
+         OUT(int64_t, 0) = n;
+         resp_size(resp, 8);
+diff --git a/runtime/ui/achievements_ui.mm b/runtime/ui/achievements_ui.mm
+index ae8761a..b803ecd 100644
+--- a/runtime/ui/achievements_ui.mm
++++ b/runtime/ui/achievements_ui.mm
+@@ -105,8 +105,8 @@ void achievements_tab(float scale) {
+         "Metroid Prime's milestones, earned as they happen in play: its bosses, upgrades, maps and rooms, the Log Book's "
+         "scans, Hard mode, and a few challenges. They follow RetroAchievements' Metroid Prime set for the GameCube.\n\n"
+         "What a save already holds when you load it doesn't count: from there on, each one is earned as it happens. "
+-        "Cheats don't stop them.\n\nThey're kept in achievements.txt, next to the save folder, apart from your saves.";
+-    if (ach_file_error()) intro += "\n\nachievements.txt couldn't be read or written: new ones are shown but may not be kept.";
++        "Cheats don't stop them.\n\nThey're kept in primerecomp.dat with your save.";
++    if (ach_file_error()) intro += "\n\nprimerecomp.dat couldn't be read or written: new ones are shown but may not be kept.";
+     if (opt_toggle("Achievements", &g_settings.achievements, false,
+                    "Earn achievements as you play, each with a popup at the bottom of the screen as it's earned.\n\n"
+                    "Off: none are earned and nothing pops up over the game. The ones already earned stay in the list.\n\n"
+@@ -184,8 +184,8 @@ void completion_tab(float scale) {
+         from += v;
+     }
+     from += c.when ? " (" + when_text(c.when) + ")." : ".";
+-    from += " Read from the game as you play (the latest moment, saved or not) and kept in completion.txt, next to the "
+-            "save folder. On the Frigate Orpheon the items don't count yet: Samus loses them there.";
++    from += " Read from the game as you play (the latest moment, saved or not) and kept in primerecomp.dat with your "
++            "save. On the Frigate Orpheon the items don't count yet: Samus loses them there.";
+ 
+     opt_section("Items");
+     snprintf(v, sizeof v, "%d%%", c.items_pct);
+diff --git a/runtime/ui/launcher.mm b/runtime/ui/launcher.mm
+index 3b95cb3..15494bf 100644
+--- a/runtime/ui/launcher.mm
++++ b/runtime/ui/launcher.mm
+@@ -40,6 +40,7 @@ extern "C" {
+ #include "settings.h"
+ #include "update.h"
+ #include "input_bind.h"
++#include "plugins.h"
+ void controls_bindings_draw(float scale);  // ui/controls_ui.mm
+ void ui_window_init(void);
+ SDL_Window *ui_window(void);
+@@ -1014,21 +1015,17 @@ static std::string when(long long t) {  // "Feb 6, 2026, 23:00"
+ }
+ 
+ static std::string save_label(const FoundSave &s) {  // "Eden (joe) - Feb 6, 2026, 23:00 - 266 KB"
+-    std::string l = !strcmp(s.from, "Backup") ? "Your save before an import" : s.from;
++    std::string l = !strcmp(s.from, "Backup") ? "Your save before an import"
++                    : !strcmp(s.from, "Sync") ? "Your save before a sync" : s.from;
+     if (s.user[0]) l += std::string(" (") + s.user + ")";
+     char sz[32];
+     snprintf(sz, sizeof sz, "%.0f KB", s.bytes / 1024.0 < 1 ? 1 : s.bytes / 1024.0);
+     return l + " - " + when(s.mtime) + " - " + sz;
+ }
+ 
+-static bool own_save(void) {  // (PrimeRecomp has a save: what an import moves aside)
+-    std::string d = std::string(saves_dir()) + "/save_0";
+-    DIR *dir = opendir(d.c_str());
+-    bool any = false;
+-    struct dirent *e;
+-    while (dir && !any && (e = readdir(dir))) any = e->d_name[0] != '.';
+-    if (dir) closedir(dir);
+-    return any;
++static bool own_save(void) {  // (PrimeRecomp has a game save: what an import moves aside)
++    // (primerecomp.dat is PrimeRecomp's own, beside save.bin: a folder with only that is not a save)
++    return file_exists(std::string(saves_dir()) + "/save_0/save.bin");
+ }
+ 
+ static void saves_section(float sc) {
+@@ -1043,6 +1040,7 @@ static void saves_section(float sc) {
+     auto do_import = [&] {
+         char backup[1200], msg[600];
+         bool ok = saves_import(&chosen, backup, sizeof backup, msg, sizeof msg);
++        if (ok) plugins_saves_committed();  // (the imported save is the committed one now)
+         result = msg, result_failed = !ok;
+         if (ok && backup[0]) {
+             const char *base = strrchr(backup, '/');
+@@ -1279,6 +1277,7 @@ extern "C" void launcher_run(const char *root) {
+     g_start_screen = 1;
+     find_earlier_copy();
+     if (!g_earlier.empty()) rt_copy_saves(g_earlier.c_str(), true);  // (before the window reads the settings)
++    plugins_saves_released();  // (SaveServ syncs both ways, if paired; also after a return from the game)
+     ui_window_init();
+     SDL_Window *win = ui_window();
+     g_launcher_win = win;
+@@ -1390,6 +1389,16 @@ extern "C" void launcher_run(const char *root) {
+         if (!status.empty()) { bg_close(); g_bg = 0; page = SETUP; }
+     }
+     while (!play) {
++        {  // a plugin needs the player (SaveServ: a save conflict): show its tab, once
++            static bool attention;
++            bool need = plugins_attention() != NULL;
++            if (need && !attention && status.empty() && !g_busy && plugins_tab_count()) {
++                page = SETTINGS;
++                menu_tabs_focus(true);
++                g_tab_request_ext = 100;
++            }
++            attention = need;
++        }
+         menu_apply_window_requests(win);  // (the Video tab's Fullscreen)
+         vk_preload_start();  // (on from the start, or just turned on in Settings: starts now, once)
+         if (g_files_deleted) {  // (Settings > Prelaunch deleted them)
+@@ -1852,6 +1861,10 @@ extern "C" void launcher_run(const char *root) {
+                 ImGui::TextColored(theme::good, "Game files ready.");
+                 ImGui::SetCursorPosX(x0);
+                 ImGui::TextColored(ImVec4(0.62f, 0.80f, 0.95f, 1), "Nintendo Switch  \xc2\xb7  v1.0.0");
++                if (const char *need = plugins_attention()) {  // (SaveServ: a save conflict, wherever the player is)
++                    ImGui::SetCursorPosX(x0);
++                    ImGui::TextColored(theme::warn, "!  %s", need);
++                }
+             } else {
+                 ImGui::TextColored(theme::warn, "!  %s", busy ? "Setting up the game files..." : status.c_str());
+                 ImGui::SetCursorPosX(x0);
+diff --git a/runtime/ui/menu.mm b/runtime/ui/menu.mm
+index fbfa9ac..ddf65a6 100644
+--- a/runtime/ui/menu.mm
++++ b/runtime/ui/menu.mm
+@@ -33,6 +33,7 @@ void controls_bindings_draw(float scale);  // controls_ui.mm
+ #include "../hle/atmocheats.h"
+ #include "../discord.h"
+ #include "../report.h"
++#include "../plugins.h"
+ }
+ // (runtime/ui/achievements_ui.mm)
+ void achievements_tab(float scale);
+@@ -1761,7 +1762,7 @@ extern "C" int menu_keyboard_run(const char *initial, int max_len, char *out, in
+ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
+     // (id: the page; -1 = Prelaunch)
+     struct Tab { const char *name; int id; bool on; };
+-    Tab tabs[11];
++    Tab tabs[11 + 8];  // (the last 8: port plugins' tabs, ids 100+)
+     int ntabs = 0;
+     if (prelaunch) tabs[ntabs++] = {"Prelaunch", -1, true};
+     // (ids 2-4 were LAS Recomp's Save Editor, Randomizer and Warp, 5 and 6 its Cheats and Gameplay - now Metroid
+@@ -1774,8 +1775,12 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
+                                   "Report a bug", "Achievements", "Completion"};
+     // Gameplay, Video, Audio, Controls, Mods, Cheats, Achievements, Completion, Report a bug, Quit
+     static const int order[] = {6, 0, 1, 8, 2, 5, 11, 12, 10, 9};
+-    for (int i : order)  // (Quit: in game only - the start screen has its own QUIT)
++    for (int i : order) {  // (Quit: in game only - the start screen has its own QUIT)
++        if (i == 10)  // (port plugins after Completion, before Report a bug)
++            for (int k = 0; k < plugins_tab_count() && ntabs < 11 + 8 - 1; k++)
++                tabs[ntabs++] = {plugins_tab_label(k), 100 + k, true};
+         if (i != 9 || !prelaunch) tabs[ntabs++] = {names[i], i, true};
++    }
+     int cur = 0;  // g_tab / g_tab_request hold ids
+     for (int i = 0; i < ntabs; i++) if (tabs[i].id == g_tab) cur = i;
+     if (!tabs[cur].on) cur = 0;
+@@ -1783,6 +1788,12 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
+     // keyboard has the controller)
+     if (g_tab_request_ext >= 0) { g_tab_request = g_tab_request_ext; g_tab_request_ext = -1; }
+     bool any_popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId), typing = ui_text_busy();
++    {  // a plugin needs the player (SaveServ: a save conflict): open its tab once
++        static bool attention;
++        bool need = plugins_attention() != NULL;
++        if (need && !attention && !any_popup && !typing && plugins_tab_count()) g_tab_request = 100;
++        attention = need;
++    }
+     static int focused_tab = -99;  // the tab the controller's cursor is on (from the frame before; -99: none)
+     if (!any_popup && !typing) {
+         int step = ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || ImGui::IsKeyPressed(ImGuiKey_E, false) ? 1
+@@ -1871,6 +1882,7 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
+                     ImGui::SetKeyboardFocusHere();
+                     ImGui::SetNavCursorVisible(true);
+                 }
++                if (t.id >= 100) plugins_panel_draw(t.id - 100, scale);
+                 switch (t.id) {
+                 case -1: prelaunch(scale); break;
+                 case 0: tab_display(); break;
+diff --git a/runtime/ui/plugin_rows.mm b/runtime/ui/plugin_rows.mm
+new file mode 100644
+index 0000000..036b70b
+--- /dev/null
++++ b/runtime/ui/plugin_rows.mm
+@@ -0,0 +1,69 @@
++// Rows a port plugin draws with (recomp_plugin.h, runtime/plugins.h), in PrimeRecomp's option-row style: the same
++// two panes, cut-corner rows, controller focus and description panel as the rest of the menu. The start screen's
++// Settings and the in-game F1 menu both use this.
++#include <stdio.h>
++#include <string.h>
++#include <map>
++#include <string>
++
++#include "imgui.h"
++#include "option_rows.h"
++#include "plugins.h"
++#include "theme.h"
++
++extern "C" void plugins_panel_draw(int i, float scale) {
++    opt_begin("##plugin", scale);
++    plugins_draw_tab(i);
++    opt_end();
++}
++
++extern "C" void plugin_ui_heading(const char *text) {
++    ImGui::SetWindowFontScale(1.25f);  // (SaveServ's PIN is one of these: it has to read from the sofa)
++    opt_section(text ? text : "");
++    ImGui::SetWindowFontScale(1.0f);
++}
++
++extern "C" void plugin_ui_text(const char *text, int warn) {
++    ImGui::PushTextWrapPos(0);
++    if (warn) ImGui::TextColored(theme::warn, "%s", text ? text : "");
++    else ImGui::TextUnformatted(text ? text : "");
++    ImGui::PopTextWrapPos();
++}
++
++extern "C" int plugin_ui_button(const char *id, const char *label, const char *value, const char *desc) {
++    ImGui::PushID(id ? id : "");
++    bool hit = opt_action(label ? label : "", value, desc);
++    ImGui::PopID();
++    return hit;
++}
++
++extern "C" int plugin_ui_toggle(const char *id, const char *label, int on, const char *desc) {
++    ImGui::PushID(id ? id : "");
++    bool hit = opt_check(label ? label : "", on != 0, NULL, desc);
++    ImGui::PopID();
++    return hit;
++}
++
++// The field edits a copy kept here, not the plugin's buf: SaveServ's buffer is replaced when a server is found while
++// the player is typing. A confirmed text is copied back to buf.
++extern "C" int plugin_ui_text_input(const char *id, const char *label, char *buf, size_t cap, const char *desc) {
++    struct Field { std::string text; };
++    static std::map<std::string, Field> fields;
++    Field &f = fields[id ? id : ""];
++    ImGui::PushID(id ? id : "");
++    bool editing = opt_text_editing(label ? label : "");
++    ImGui::PopID();
++    size_t n = cap > 0 ? cap : 1;
++    if (!editing) {
++        f.text.assign(buf ? buf : "", buf && cap ? strnlen(buf, cap) : 0);
++        if (f.text.size() < n) f.text.resize(n, '\0');
++        else f.text.resize(n);
++    } else if (f.text.size() < n) {
++        f.text.resize(n, '\0');
++    }
++    ImGui::PushID(id ? id : "");
++    bool done = opt_text(label ? label : "", &f.text[0], f.text.size(), NULL, desc);
++    ImGui::PopID();
++    if (done && buf && cap) snprintf(buf, cap, "%s", f.text.c_str());
++    return done && buf && cap;
++}
+diff --git a/runtime/update.c b/runtime/update.c
+index 03ec4e3..a83ee19 100644
+--- a/runtime/update.c
++++ b/runtime/update.c
+@@ -190,6 +190,7 @@ static const char *local_version(void) {
+ }
+ 
+ static bool copy_installs(void) {
++    if (getenv("PRIMERECOMP_NO_SELF_UPDATE")) return false;  // (a portable SaveServ build: update.sh rebuilds it)
+ #ifdef _WIN32
+     char dir[1024], p[1100];
+     if (!exe_dir(dir, sizeof dir)) return false;
+diff --git a/tools/build_saveserv_plugin.sh b/tools/build_saveserv_plugin.sh
+new file mode 100755
+index 0000000..38967a4
+--- /dev/null
++++ b/tools/build_saveserv_plugin.sh
+@@ -0,0 +1,22 @@
++#!/bin/bash
++# The SaveServ save sync plugin for the release scripts: build/plugins/saveserv.so, built in podman by the
++# saveserv-plugin repository's own script (Steam Runtime 3: runs on the Steam Deck and any current distribution).
++# SAVESERV_PLUGIN_SRC=<a checkout> builds that one as it is; otherwise build/saveserv-plugin, cloned from the local
++# Forgejo at the commit below.
++set -euo pipefail
++cd "$(dirname "$0")/.."
++REV=6dd6bbb40b3935d99eef1601057a5efd17c12168
++URL=http://forgejo.docker-host.lan/wingrepo/saveserv-plugin.git
++SRC=${SAVESERV_PLUGIN_SRC:-$PWD/build/saveserv-plugin}
++if [ -z "${SAVESERV_PLUGIN_SRC:-}" ]; then
++    [ -d "$SRC/.git" ] || git clone -q "$URL" "$SRC"
++    git -C "$SRC" remote set-url origin "$URL"
++    git -C "$SRC" fetch -q origin
++    git -C "$SRC" checkout -q "$REV"
++    git -C "$SRC" submodule sync -q  # (its URL is relative to the clone's)
++    git -C "$SRC" submodule update --init -q
++fi
++"$SRC/build/build.sh"
++mkdir -p build/plugins
++cp "$SRC/dist/saveserv.so" build/plugins/saveserv.so
++ls -la build/plugins/saveserv.so
+diff --git a/tools/linux/AppRun b/tools/linux/AppRun
+index 0123405..77f5299 100755
+--- a/tools/linux/AppRun
++++ b/tools/linux/AppRun
+@@ -1,4 +1,27 @@
+ #!/bin/sh
+-# AppImage entry: the game, with its shipped files next to it (runtime/paths.c rt_resource)
++# AppImage entry: the game, with its shipped files next to it (runtime/paths.c rt_resource).
++#
++# A portable bundle may keep its data root and plugins next to the .AppImage:
++#   PrimeRecomp-...AppImage
++#   data/extracted/...        (or data.tar, extracted by the bundle's run.sh)
++#   plugins/saveserv.so
++# Those are outside the image, so replacing the AppImage on update cannot remove them. In that case the app does not
++# install upstream updates by itself (they would replace this build with an unpatched one): the bundle's update.sh
++# rebuilds it with the SaveServ host patch.
+ HERE=$(dirname "$(readlink -f "$0")")
++SELF=${APPIMAGE:-$0}
++if [ -n "$SELF" ] && [ -e "$SELF" ]; then
++    BASE=$(dirname "$(readlink -f "$SELF")")
++else
++    BASE=
++fi
++if [ -n "$BASE" ] && [ -d "$BASE/data/extracted" ] && [ -z "${LARECOMP_DATA_ROOT:-}" ]; then
++    export LARECOMP_DATA_ROOT="$BASE/data"
++fi
++if [ -n "$BASE" ] && [ -d "$BASE/plugins" ] && [ -z "${PRIMERECOMP_PLUGIN_DIR:-}" ]; then
++    export PRIMERECOMP_PLUGIN_DIR="$BASE/plugins"
++fi
++if [ -n "${LARECOMP_DATA_ROOT:-}" ] || [ -n "${PRIMERECOMP_PLUGIN_DIR:-}" ]; then
++    export PRIMERECOMP_NO_SELF_UPDATE="${PRIMERECOMP_NO_SELF_UPDATE:-1}"
++fi
+ exec "$HERE/usr/bin/primerecomp" "$@"
+diff --git a/tools/linux/appimage.sh b/tools/linux/appimage.sh
+index 4eca041..12a1f78 100755
+--- a/tools/linux/appimage.sh
++++ b/tools/linux/appimage.sh
+@@ -9,6 +9,7 @@ cd "$(dirname "$0")/../.."
+ ARCH=${1:?usage: tools/linux/appimage.sh x86_64|aarch64}
+ case $ARCH in x86_64) PODARCH=amd64 ;; aarch64) PODARCH=arm64 ;;
+     *) echo "unknown arch $ARCH"; exit 1 ;; esac
++[ "$ARCH" != x86_64 ] || [ -f build/plugins/saveserv.so ] || tools/build_saveserv_plugin.sh
+ 
+ image() {  # arch -> tag (built once, then cached by podman)
+     podman build -q --arch "$1" -t "localhost/primerecomp-build:$1" -f tools/linux/Containerfile tools/linux >/dev/null
+diff --git a/tools/linux/package.sh b/tools/linux/package.sh
+index 3471416..c985ec0 100755
+--- a/tools/linux/package.sh
++++ b/tools/linux/package.sh
+@@ -47,6 +47,9 @@ cp -R "$L/helper/primegen" build/zig "$APPDIR/usr/bin/"
+ mkdir "$APPDIR/usr/bin/gamelib-src"
+ cp runtime/cpu.h runtime/simd.h runtime/simd_fp.h runtime/gamelib.h tools/gamelib_entry.c runtime/hle/hle_symbols.txt \
+    "$APPDIR/usr/bin/gamelib-src/"
++if [ "$ARCH" = x86_64 ] && [ -f build/plugins/saveserv.so ]; then  # (save sync: runtime/plugins.c)
++    mkdir "$APPDIR/usr/bin/plugins" && cp build/plugins/saveserv.so "$APPDIR/usr/bin/plugins/"
++fi
+ cp tools/linux/AppRun "$APPDIR/" && chmod +x "$APPDIR/AppRun"
+ cp recomplauncher.json "$APPDIR/recomplauncher.json"  # (the launcher reads it from the image)
+ cp tools/linux/primerecomp.desktop "$APPDIR/"
+diff --git a/tools/test_savemeta.c b/tools/test_savemeta.c
+new file mode 100644
+index 0000000..594e161
+--- /dev/null
++++ b/tools/test_savemeta.c
+@@ -0,0 +1,121 @@
++#define _GNU_SOURCE
++// Test for runtime/savemeta.c (not part of the app): the one file beside save.bin, the old .txt migration, and the
++// rule that changes wait for a save when there is no save.bin yet.
++//
++//   cc -DSAVEMETA_TEST -Iruntime tools/test_savemeta.c runtime/savemeta.c -o build/test_savemeta -lpthread
++//   build/test_savemeta
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "savemeta.h"
++
++static char g_root[1024];
++const char *saves_dir(void) { return g_root; }  // (the test's save folder)
++const char *rt_data_root(void) { return g_root; }  // (where the old .txt files are)
++
++static void path(char *out, size_t n, const char *rel) { snprintf(out, n, "%s/%s", g_root, rel); }
++
++static void touch(const char *rel, const char *text) {
++    char p[1200];
++    path(p, sizeof p, rel);
++    FILE *f = fopen(p, "wb");
++    assert(f);
++    if (text) fputs(text, f);
++    fclose(f);
++}
++
++static void remove_rel(const char *rel) {
++    char p[1200];
++    path(p, sizeof p, rel);
++    remove(p);
++}
++
++static bool exists(const char *rel) {
++    char p[1200];
++    path(p, sizeof p, rel);
++    struct stat st;
++    return stat(p, &st) == 0;
++}
++
++int main(void) {
++    char tmpl[] = "/tmp/primerecomp-savemeta-XXXXXX";
++    char *d = mkdtemp(tmpl);
++    assert(d);
++    snprintf(g_root, sizeof g_root, "%s", d);
++    char p[1200];
++    path(p, sizeof p, "save_0");
++    assert(mkdir(p, 0755) == 0);
++    char bin[1200];
++    path(bin, sizeof bin, "save_0/save.bin");
++    touch("save_0/save.bin", "save");
++
++    SaveMeta m;
++    bool there;
++    savemeta_reload();
++    assert(savemeta_read(&m, &there));
++    assert(!there && m.n_ach == 0 && !m.has_completion);
++
++    SaveMetaAch a[] = {{"queen", 1700000000}};
++    assert(savemeta_write_achievements(a, 1));
++    assert(savemeta_read(&m, &there));
++    assert(there && m.n_ach == 1 && !strcmp(m.ach[0].id, "queen") && m.ach[0].when == 1700000000);
++
++    Completion c;
++    memset(&c, 0, sizeof c);
++    c.when = 1700000100;
++    c.difficulty = 2;
++    c.play_time = 123.5;
++    c.items_pct = 42;
++    c.scans_done = 7, c.scans_total = 11;
++    c.upgrades = 0x12345, c.artifacts = 0x5a5;
++    c.rooms_visited[0] = 3, c.rooms_total[0] = 28, c.mapped[0] = true;
++    assert(savemeta_write_completion(&c, true));
++    assert(savemeta_read(&m, &there));
++    assert(there && m.n_ach == 1 && m.has_completion);  // (the achievement list survived)
++    assert(m.completion.when == 1700000100 && m.completion.difficulty == 2);
++    assert(m.completion.play_time == 123.5 && m.completion.items_pct == 42);
++    assert(m.completion.rooms_visited[0] == 3 && m.completion.mapped[0]);
++
++    // An achievement earned before the game's first save is held, not written (SaveServ must not see a metadata-only
++    // save); the first save's Commit flushes it.
++    unlink(bin);
++    SaveMetaAch b[] = {{"queen", 1700000000}, {"escape", 1700000200}};
++    assert(savemeta_write_achievements(b, 2));
++    savemeta_reload();
++    assert(savemeta_read(&m, &there));
++    assert(!there && m.n_ach == 0);  // (strict per-save: metadata without save.bin isn't a save)
++    touch("save_0/save.bin", "save");
++    assert(savemeta_write_achievements(b, 2));  // (now it has a save to go beside)
++    unlink(bin);
++    SaveMetaAch b2[] = {{"queen", 1700000000}, {"escape", 1700000200}, {"ridley", 1700000300}};
++    assert(savemeta_write_achievements(b2, 3));  // (held: no save)
++    touch("save_0/save.bin", "save");
++    savemeta_flush();  // (the game's Commit)
++    savemeta_reload();
++    assert(savemeta_read(&m, &there) && m.n_ach == 3);
++
++    // The old root .txt files migrate once, into the save's file.
++    remove_rel("save_0/primerecomp.dat");
++    touch("achievements.txt", "queen 1700000000\nhive_totem 1700000300\n");
++    touch("completion.txt", "when 1700000400\ndifficulty 1\nplay_time 99\nitems 10%%\nscans 3/5\narea 0 2/28 1\n");
++    savemeta_reload();
++    assert(savemeta_read(&m, &there));
++    assert(there && m.n_ach == 2 && m.has_completion);  // (migrated, then written beside the save)
++    assert(!strcmp(m.ach[1].id, "hive_totem") && m.completion.items_pct == 10 && m.completion.mapped[0]);
++    assert(exists("achievements.txt.migrated") && exists("completion.txt.migrated"));
++    assert(exists("save_0/primerecomp.dat"));
++
++    // A corrupt file is an error, not a crash and not a silent empty save.
++    touch("save_0/primerecomp.dat", "not a metadata file");
++    savemeta_reload();
++    assert(!savemeta_read(&m, &there) && savemeta_file_error());
++
++    snprintf(p, sizeof p, "rm -rf %s", g_root);
++    system(p);
++    puts("savemeta: ok");
++    return 0;
++}
+diff --git a/tools/test_saveserv_plugin.c b/tools/test_saveserv_plugin.c
+new file mode 100644
+index 0000000..cdf4f2f
+--- /dev/null
++++ b/tools/test_saveserv_plugin.c
+@@ -0,0 +1,70 @@
++// tools/test_saveserv_plugin.sh's stand-in for the game: runtime/plugins.c as it ships, the real plugin, and each
++// argument a step: load, released, loading, committed, attention (prints yes / no), shutdown <ms>, sleep <ms>,
++// write <file in save_0> <text>, until <text> <seconds> (the plugin's rows drawn until one contains text; exit 1 if
++// none does).
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "paths.h"
++#include "plugins.h"
++
++const char *rt_data_root(void) { return getenv("TEST_ROOT"); }
++const char *saves_dir(void) {
++    static char p[1200];
++    snprintf(p, sizeof p, "%s/save", getenv("TEST_ROOT"));
++    return p;
++}
++bool rt_resource(const char *name, const char *dev, char *out, size_t n) {
++    (void)name, (void)dev;
++    const char *p = getenv("TEST_PLUGINS");
++    if (!p) return false;
++    snprintf(out, n, "%s", p);
++    return true;
++}
++void settings_load(void) {}
++const char *settings_language(void) { return "en"; }
++const char *rt_version(void) { return "test"; }
++void plugins_save_lock(void) {}
++void plugins_save_unlock(void) {}
++
++static const char *g_want;
++static bool g_seen_it;
++static void row(const char *t) { if (g_want && t && strstr(t, g_want)) g_seen_it = true; }
++void plugin_ui_heading(const char *t) { row(t); }
++void plugin_ui_text(const char *t, int warn) { (void)warn; row(t); }
++int plugin_ui_button(const char *i, const char *l, const char *v, const char *d) { (void)i, (void)d; row(l); row(v); return 0; }
++int plugin_ui_toggle(const char *i, const char *l, int on, const char *d) { (void)i, (void)on, (void)d; row(l); return 0; }
++int plugin_ui_text_input(const char *i, const char *l, char *b, size_t c, const char *d) {
++    (void)i, (void)b, (void)c, (void)d; row(l); return 0;
++}
++
++int main(int argc, char **argv) {
++    setvbuf(stderr, NULL, _IOLBF, 0);
++    for (int i = 1; i < argc; i++) {
++        const char *c = argv[i];
++        if (!strcmp(c, "load")) plugins_load();
++        else if (!strcmp(c, "released")) plugins_saves_released();
++        else if (!strcmp(c, "loading")) plugins_saves_loading();
++        else if (!strcmp(c, "committed")) plugins_saves_committed();
++        else if (!strcmp(c, "attention")) puts(plugins_attention() ? "yes" : "no");
++        else if (!strcmp(c, "shutdown")) plugins_shutdown(atoi(argv[++i]));
++        else if (!strcmp(c, "sleep")) usleep((useconds_t)atoi(argv[++i]) * 1000);
++        else if (!strcmp(c, "write")) {
++            char p[1300];
++            snprintf(p, sizeof p, "%s/save/save_0/%s", getenv("TEST_ROOT"), argv[i + 1]);
++            FILE *f = fopen(p, "wb");
++            if (!f) return 2;
++            fputs(argv[i + 2], f), fclose(f), i += 2;
++        } else if (!strcmp(c, "until")) {
++            g_want = argv[++i], g_seen_it = false;
++            int tenths = atoi(argv[++i]) * 10;
++            while (tenths-- > 0 && !g_seen_it) plugins_draw_tab(0), usleep(100000);
++            if (!g_seen_it) { fprintf(stderr, "never saw: %s\n", g_want); return 1; }
++        } else return 2;
++    }
++    return 0;
++}
+diff --git a/tools/test_saveserv_plugin.sh b/tools/test_saveserv_plugin.sh
+new file mode 100755
+index 0000000..c6a98f6
+--- /dev/null
++++ b/tools/test_saveserv_plugin.sh
+@@ -0,0 +1,100 @@
++#!/bin/bash
++# The SaveServ plugin in this port's host code (runtime/plugins.c), against a throwaway server with no network: nothing
++# of a real server or save is touched. Needs build/plugins/saveserv.so (tools/build_saveserv_plugin.sh) and the
++# server's script: SAVESERV_PY=<SaveServ>/server/saveserv.py, default the build/saveserv-plugin checkout's. What the
++# plugin does itself is tested in its own repository (build/build.sh test); this is what the port adds: the save hooks,
++# the commit upload, the start screen's both-way sync, the sync backups, the last save at quit, the kill switch.
++set -u
++cd "$(dirname "$0")/.."
++if [ "${1:-}" != inside ]; then
++    PY=${SAVESERV_PY:-$PWD/build/saveserv-plugin/external/SaveServ/server/saveserv.py}
++    [ -f "$PY" ] || { echo "no server script: set SAVESERV_PY (looked at $PY)"; exit 2; }
++    exec podman run --rm --network none --security-opt label=disable -v "$PWD:/src" -v "$PY:/saveserv.py:ro" -w /src \
++        docker.io/library/python:3.12-bookworm tools/test_saveserv_plugin.sh inside
++fi
++T=$(mktemp -d)
++cc -std=gnu11 -O1 -Wall -Iruntime -o "$T/host" tools/test_saveserv_plugin.c runtime/plugins.c -lpthread -ldl || exit 1
++PORT=8787 URL=http://127.0.0.1:8787 J=$T/cookies fails=0
++ok() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got [$2] want [$3]"; fails=$((fails + 1)); fi; }
++
++SAVESERV_DATA=$T/srv SAVESERV_PORT=$PORT SAVESERV_THUMBNAILS=0 python3 -I /saveserv.py >"$T/srv.log" 2>&1 &
++SRV=$!
++trap 'kill $SRV 2>/dev/null' EXIT
++for i in $(seq 50); do curl -s "$URL/api/hello" >/dev/null && break; sleep 0.1; done
++web() { curl -sS -b "$J" -c "$J" -H 'X-SaveServ: 1' -H 'Content-Type: application/json' -d "$2" "$URL$1" >/dev/null; }
++web /web/register '{"name":"tester","password":"testtest1"}'
++js() { python3 -c "import json,sys; print(json.load(sys.stdin)['$1'])"; }
++
++mkdir "$T/plugins" && cp build/plugins/saveserv.so "$T/plugins/"
++pair() {  # a device with its own token, as the plugin's pairing leaves it
++    local r id; r=$(curl -sS -H 'Content-Type: application/json' -d "{\"name\":\"$1\"}" "$URL/api/pair")
++    id=$(echo "$r" | js id)
++    web /web/pair "{\"pin\":\"$(echo "$r" | js pin)\"}"
++    r=$(curl -sS "$URL/api/pair/$id")
++    printf 'server=%s\ndevice=%s\naccount=tester\ntoken=%s\n' "$URL" "$1" "$(echo "$r" | js token)" >"$T/$1.cfg"
++    mkdir -p "$T/$1/save/save_0"
++}
++dev() { local d=$1; shift; TEST_ROOT=$T/$d TEST_PLUGINS=${TP:-$T/plugins} SAVESERV_CONFIG=$T/$d.cfg "$T/host" "$@" 2>>"$T/$d.log"; }
++save() { printf %s "$3" >"$T/$1/save/save_0/$2"; }
++srv_main() {
++    curl -s -H "Authorization: Bearer $(sed -n 's/^token=//p' "$T/a.cfg")" "$URL/api/saves/mpr/save" >"$T/get.tar"
++    tar -xOf "$T/get.tar" save.bin
++}
++
++pair a; save a save.bin main-1; save a primerecomp.dat meta-a
++dev a load loading shutdown 4000
++ok "first upload" "$(srv_main)" main-1
++ok "metadata uploaded" "$(tar -xOf "$T/get.tar" primerecomp.dat)" meta-a
++ok "plugin's state written" "$(cut -f1,2 "$T/a/plugin-data/saveserv/state.tsv")" "$(printf 'mpr\tsave')"
++
++# a second device that has the first revision (its state says so) uploads a newer save; a's start screen takes it,
++# keeping the old one as a sync backup
++pair b; save b save.bin main-2
++mkdir -p "$T/b/plugin-data/saveserv" && cp "$T/a/plugin-data/saveserv/state.tsv" "$T/b/plugin-data/saveserv/state.tsv"
++dev b load loading shutdown 4000
++ok "second device uploaded" "$(srv_main)" main-2
++dev a load released until "Save received" 10 shutdown 500
++ok "start screen: download" "$(cat "$T/a/save/save_0/save.bin")" main-2
++new=$(ls -d "$T"/a/save/save_0.before-sync-* | tail -1)
++ok "the old save is kept before a sync" "$(cat "$new/save.bin")" main-1
++ok "the old metadata is kept before a sync" "$(cat "$new/primerecomp.dat")" meta-a
++ok "strict per-save: metadata the server save doesn't have is removed" \
++    "$(test -e "$T/a/save/save_0/primerecomp.dat" && echo yes || echo no)" no
++
++# in game: after Commit, the save goes up (the plugin waits for it to settle)
++dev b load loading write save.bin main-three committed until "Save sent" 25 shutdown 2000
++ok "in game: committed and sent" "$(srv_main)" main-three
++
++# quitting right after a save: sent, though it hadn't settled
++dev b load loading write save.bin main-four committed shutdown 8000
++ok "at quit: the last save is sent" "$(srv_main)" main-four
++
++# a new device, no save folder yet
++pair c; rm -rf "$T/c/save"
++dev c load released until "Save received" 10 shutdown 500
++ok "new device: the save arrives" "$(cat "$T/c/save/save_0/save.bin")" main-four
++
++# a conflict is a question, and nothing is sent
++pair x; save x save.bin main-x
++ok "a conflict needs the player" "$(dev x load loading until "changed here and on" 5 attention sleep 1200 shutdown 2000)" yes
++ok "no state: a conflict" "$(srv_main)" main-four
++
++# the kill switch
++pair k; save k save.bin main-k
++LARECOMP_PLUGINS=0 dev k load loading shutdown 500
++ok "LARECOMP_PLUGINS=0: none loaded" "$(ls "$T/k/plugin-data" 2>/dev/null | wc -l)" 0
++ok "LARECOMP_PLUGINS=0: nothing sent" "$(srv_main)" main-four
++
++# PrimeRecomp's primerecomp.dat is part of the save: it goes up and comes down with save.bin. (b's state matches the
++# server's current revision, so this is an upload, not a conflict.)
++save b primerecomp.dat meta-b
++dev b load loading shutdown 4000
++ok "the save is still the same" "$(srv_main)" main-four
++ok "metadata uploaded" "$(tar -xOf "$T/get.tar" primerecomp.dat)" meta-b
++pair n; rm -rf "$T/n/save"
++dev n load released until "Save received" 10 shutdown 500
++ok "metadata arrives with the save" "$(cat "$T/n/save/save_0/primerecomp.dat")" meta-b
++ok "the same save.bin comes with it" "$(cat "$T/n/save/save_0/save.bin")" main-four
++
++[ $fails = 0 ] && echo "all passed" || { echo "$fails failed"; tail -n 20 "$T"/*.log; }
++exit $fails
